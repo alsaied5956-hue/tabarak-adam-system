@@ -11,12 +11,21 @@ export interface PrintOptions {
   customCss?: string;
 }
 
+function escapeHtmlText(val: string): string {
+  return String(val ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 export function generatePrintableHtml(
   clonedContentHtml: string,
   options: PrintOptions = {}
 ): string {
   const orientation = options.orientation || "portrait";
-  const title = options.title || "تقرير منظومة الأستاذة إيمان الدمشيتي";
+  const title = escapeHtmlText(options.title || "تقرير منظومة الأستاذة إيمان الدمشيتي");
 
   return `<!DOCTYPE html>
 <html lang="ar" dir="rtl">
@@ -236,6 +245,7 @@ export function printElement(
     // Try opening a new tab/window in Google Chrome
     const printWindow = window.open("", "_blank");
     if (printWindow) {
+      printWindow.opener = null;
       printWindow.document.open();
       printWindow.document.write(fullHtml);
       printWindow.document.close();

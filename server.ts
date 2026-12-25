@@ -544,13 +544,38 @@ async function startServer() {
   // Middleware for body parsing and request isolation
   app.use(express.json({ limit: "25mb" }));
 
-  // Enable CORS for external programs, scripts, or apps pulling data
-  app.use((_req: Request, res: Response, next: NextFunction) => {
-    res.setHeader("Access-Control-Allow-Origin", "*");
-    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, x-session-id, x-device-id");
-    if (_req.method === "OPTIONS") {
-      return res.sendStatus(204);
+  // Security headers + strict origin allowlist (never wildcard CORS on authenticated APIs)
+  const configuredOrigins = (process.env.ALLOWED_ORIGINS || "")
+    .split(",")
+    .map((o) => o.trim())
+    .filter(Boolean);
+
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+
+    const origin = req.headers.origin;
+    const reqHost = req.headers["x-forwarded-host"] || req.headers.host;
+    let isAllowedOrigin = false;
+    if (origin) {
+      if (configuredOrigins.includes(origin)) {
+        isAllowedOrigin = true;
+      } else if (reqHost) {
+        try {
+          isAllowedOrigin = new URL(origin).host === String(reqHost);
+        } catch {
+          isAllowedOrigin = false;
+        }
+      }
+    }
+    if (origin && isAllowedOrigin) {
+      res.setHeader("Access-Control-Allow-Origin", origin);
+      res.setHeader("Vary", "Origin");
+      res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+      res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, x-session-id, x-device-id");
+    }
+    if (req.method === "OPTIONS") {
+      return res.sendStatus(isAllowedOrigin || !origin ? 204 : 403);
     }
     next();
   });

@@ -85,9 +85,9 @@ export const isSupabaseConfigured: boolean = Boolean(
 // -------------------------------------------------------------
 // Firebase Configuration
 // -------------------------------------------------------------
-const defaultProjectId = (firebaseAppletConfig as any)?.projectId || "ai-studio-applet-webapp-dffd3";
-const defaultApiKey = (firebaseAppletConfig as any)?.apiKey || "AIzaSyA8SdOtbVmBF7tsfIC_WsAgOFQj6tkyjaw";
-const defaultAuthDomain = (firebaseAppletConfig as any)?.authDomain || `${defaultProjectId}.firebaseapp.com`;
+const defaultProjectId = (firebaseAppletConfig as any)?.projectId || "";
+const defaultApiKey = (firebaseAppletConfig as any)?.apiKey || "";
+const defaultAuthDomain = (firebaseAppletConfig as any)?.authDomain || (defaultProjectId ? `${defaultProjectId}.firebaseapp.com` : "");
 const defaultDatabaseUrl = (firebaseAppletConfig as any)?.databaseURL || "";
 
 export const FIREBASE_CONFIG = {
@@ -132,7 +132,7 @@ export function logDatabaseConfiguration() {
       endpoint: SUPABASE_CONFIG.url,
       anonKeyLength: SUPABASE_CONFIG.anonKey.length,
       isCustomEnv: !SUPABASE_CONFIG.isDefaultFallback,
-      source: resolveEnvValue(["NEXT_PUBLIC_SUPABASE_URL"]) ? "NEXT_PUBLIC_SUPABASE_URL" : "default_fallback",
+      source: staticViteSupabaseUrl ? "VITE_SUPABASE_URL" : "process_env",
     });
   } else {
     console.warn("⚠️ Supabase: Missing NEXT_PUBLIC_SUPABASE_URL or NEXT_PUBLIC_SUPABASE_ANON_KEY.");

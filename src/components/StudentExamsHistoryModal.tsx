@@ -316,7 +316,15 @@ export const StudentExamsHistoryModal: React.FC<StudentExamsHistoryModalProps> =
     openWhatsApp(parentPhone, report);
   };
 
-  // Print Student Report Card
+  // Print Student Report Card (HTML-escaped against script injection)
+  const escapeHtml = (val: unknown): string =>
+    String(val ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+
   const handlePrint = () => {
     const printWindow = window.open("", "_blank");
     if (!printWindow) {
@@ -329,7 +337,7 @@ export const StudentExamsHistoryModal: React.FC<StudentExamsHistoryModalProps> =
       <html dir="rtl" lang="ar">
       <head>
         <meta charset="utf-8" />
-        <title>كشف درجات الطالب - ${student.name}</title>
+        <title>كشف درجات الطالب - ${escapeHtml(student.name)}</title>
         <style>
           body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; padding: 25px; direction: rtl; color: #1e293b; }
           .header { text-align: center; border-bottom: 2px solid #0284c7; padding-bottom: 15px; margin-bottom: 20px; }
@@ -363,10 +371,10 @@ export const StudentExamsHistoryModal: React.FC<StudentExamsHistoryModalProps> =
         </div>
 
         <div class="student-card">
-          <div><strong>اسم الطالب/ة:</strong> ${student.name}</div>
-          <div><strong>كود الباركود:</strong> ${student.barcode}</div>
-          <div><strong>الصف الدراسي:</strong> ${student.groupGrade}</div>
-          <div><strong>المجموعة:</strong> ${student.groupDays} (${student.groupTime || "موعد ثابت"})</div>
+          <div><strong>اسم الطالب/ة:</strong> ${escapeHtml(student.name)}</div>
+          <div><strong>كود الباركود:</strong> ${escapeHtml(student.barcode)}</div>
+          <div><strong>الصف الدراسي:</strong> ${escapeHtml(student.groupGrade)}</div>
+          <div><strong>المجموعة:</strong> ${escapeHtml(student.groupDays)} (${escapeHtml(student.groupTime || "موعد ثابت")})</div>
         </div>
 
         <div class="stats-row">
@@ -402,13 +410,13 @@ export const StudentExamsHistoryModal: React.FC<StudentExamsHistoryModalProps> =
                 (e, idx) => `
               <tr>
                 <td>${idx + 1}</td>
-                <td><strong>${e.examTitle}</strong></td>
-                <td>${e.date}</td>
-                <td>${e.score} / ${e.maxScore}</td>
+                <td><strong>${escapeHtml(e.examTitle)}</strong></td>
+                <td>${escapeHtml(e.date)}</td>
+                <td>${escapeHtml(e.score)} / ${escapeHtml(e.maxScore)}</td>
                 <td>
                   <span class="badge ${
                     e.percentage >= 85 ? "badge-green" : e.percentage >= 65 ? "badge-yellow" : "badge-red"
-                  }">${e.percentage}%</span>
+                  }">${escapeHtml(e.percentage)}%</span>
                 </td>
                 <td>${
                   e.percentage >= 90
@@ -419,7 +427,7 @@ export const StudentExamsHistoryModal: React.FC<StudentExamsHistoryModalProps> =
                     ? "جيد"
                     : "يحتاج تركيز"
                 }</td>
-                <td>${e.notes || "-"}</td>
+                <td>${escapeHtml(e.notes || "-")}</td>
               </tr>
             `
               )
@@ -428,7 +436,7 @@ export const StudentExamsHistoryModal: React.FC<StudentExamsHistoryModalProps> =
         </table>
 
         <div class="footer">
-          تم استخراج هذا التقرير رسمياً من منظومة متابعة ميس إيمان الدمشيتي بتاريخ ${getTodayKey()}
+          تم استخراج هذا التقرير رسمياً من منظومة متابعة ميس إيمان الدمشيتي بتاريخ ${escapeHtml(getTodayKey())}
         </div>
 
         <script>
@@ -438,6 +446,7 @@ export const StudentExamsHistoryModal: React.FC<StudentExamsHistoryModalProps> =
       </html>
     `;
 
+    printWindow.opener = null;
     printWindow.document.write(html);
     printWindow.document.close();
   };

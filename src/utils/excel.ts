@@ -298,12 +298,22 @@ export function exportAllAttendanceHistoryToExcel(
 }
 
 export function parseStudentsFromExcelFile(file: File): Promise<{ students: Partial<Student>[]; errors: string[] }> {
+  const MAX_EXCEL_BYTES = 10 * 1024 * 1024;
+  const MAX_EXCEL_ROWS = 20000;
+  const lowerName = (file?.name || "").toLowerCase();
+  if (!lowerName.endsWith(".xlsx") && !lowerName.endsWith(".xls") && !lowerName.endsWith(".csv")) {
+    return Promise.reject(new Error("صيغة الملف غير مدعومة. ارفع ملف .xlsx أو .xls أو .csv فقط."));
+  }
+  if (file.size > MAX_EXCEL_BYTES) {
+    return Promise.reject(new Error("حجم ملف الإكسيل كبير جداً (الحد الأقصى 10 ميجابايت)."));
+  }
+
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = (e) => {
       try {
         const data = new Uint8Array(e.target?.result as ArrayBuffer);
-        const workbook = XLSX.read(data, { type: "array" });
+        const workbook = XLSX.read(data, { type: "array", sheetRows: MAX_EXCEL_ROWS + 1 });
 
         if (!workbook.SheetNames || workbook.SheetNames.length === 0) {
           throw new Error("ملف الإكسيل فارغ ولا يحتوي على أي أوراق عمل (Sheets).");
@@ -318,6 +328,9 @@ export function parseStudentsFromExcelFile(file: File): Promise<{ students: Part
         const jsonData = XLSX.utils.sheet_to_json<Record<string, unknown>>(worksheet);
         if (!jsonData || jsonData.length === 0) {
           throw new Error("ورقة العمل لا تحتوي على أي صفوف أو بيانات طلاب للاستيراد.");
+        }
+        if (jsonData.length > MAX_EXCEL_ROWS) {
+          throw new Error(`عدد الصفوف يتجاوز الحد المسموح (${MAX_EXCEL_ROWS} صف). قسّم الملف إلى أجزاء أصغر.`);
         }
 
         const parsedStudents: Partial<Student>[] = [];
