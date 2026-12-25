@@ -1,0 +1,14 @@
+[
+  {
+    "deviceId": "dev_cmkphyp_my365ed5",
+    "deviceName": "جهاز فحص رئيسي",
+    "deviceLocation": "البوابة الرئيسية",
+    "lastActive": 1798214055395,
+    "ip": "127.0.0.1",
+    "status": "online",
+    "totalScansCount": 1,
+    "lastScanType": "دخول",
+    "lastScanStudentName": "ابراهيم تامر البرعي",
+    "lastScanTime": "٠٣:٥٤ م"
+  }
+]

@@ -1,0 +1,19 @@
+[
+  {
+    "id": "scan_1798214055394_4an66",
+    "deviceId": "dev_cmkphyp_my365ed5",
+    "deviceName": "جهاز فحص رئيسي",
+    "deviceLocation": "البوابة الرئيسية",
+    "barcode": "101799",
+    "studentName": "ابراهيم تامر البرعي",
+    "grade": "الصف الرابع الابتدائي",
+    "days": "أحد - ثلاثاء - خميس",
+    "type": "دخول",
+    "timestamp": 1798214055394,
+    "timeIso": "2026-12-25T15:54:15.372Z",
+    "timeDisplay": "٠٣:٥٤ م",
+    "dateKey": "2026-12-25",
+    "notes": "",
+    "syncedToUnified": false
+  }
+]
