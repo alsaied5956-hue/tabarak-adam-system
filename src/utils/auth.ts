@@ -9,6 +9,67 @@ import type { Session } from "@supabase/supabase-js";
 import { supabase } from "./supabaseClient";
 import { isSupabaseConfigured } from "./envConfig";
 import type { PermissionKey, UserAccount } from "../types";
+import { openIndexedDB } from "./indexedDB";
+import { ARCHITECTURE_DB_CONFIG } from "../architecture/dbSchema";
+
+const CACHED_STAFF_PROFILE_KEY = "cached_staff_profile_v1";
+
+async function saveCachedStaffProfile(profile: UserAccount): Promise<void> {
+  try {
+    const db = await openIndexedDB();
+    if (!db) return;
+    const sanitized: UserAccount = {
+      id: profile.id,
+      username: profile.username,
+      email: profile.email,
+      displayName: profile.displayName,
+      role: profile.role,
+      permissions: Array.isArray(profile.permissions) ? profile.permissions : [],
+      isActive: profile.isActive !== false,
+    };
+    const tx = db.transaction(ARCHITECTURE_DB_CONFIG.stores.CLIENT_STATE, "readwrite");
+    tx.objectStore(ARCHITECTURE_DB_CONFIG.stores.CLIENT_STATE).put({
+      key: CACHED_STAFF_PROFILE_KEY,
+      value: sanitized,
+    });
+  } catch {
+    // Non-fatal
+  }
+}
+
+export async function clearCachedStaffProfile(): Promise<void> {
+  try {
+    const db = await openIndexedDB();
+    if (!db) return;
+    const tx = db.transaction(ARCHITECTURE_DB_CONFIG.stores.CLIENT_STATE, "readwrite");
+    tx.objectStore(ARCHITECTURE_DB_CONFIG.stores.CLIENT_STATE).delete(CACHED_STAFF_PROFILE_KEY);
+  } catch {
+    // Non-fatal
+  }
+}
+
+export async function loadCachedStaffProfileForOffline(expectedUserId: string): Promise<UserAccount | null> {
+  if (!expectedUserId) return null;
+  try {
+    const db = await openIndexedDB();
+    if (!db) return null;
+    return await new Promise<UserAccount | null>((resolve) => {
+      const tx = db.transaction(ARCHITECTURE_DB_CONFIG.stores.CLIENT_STATE, "readonly");
+      const req = tx.objectStore(ARCHITECTURE_DB_CONFIG.stores.CLIENT_STATE).get(CACHED_STAFF_PROFILE_KEY);
+      req.onsuccess = () => {
+        const val = req.result?.value as UserAccount | undefined;
+        if (val && val.id === expectedUserId && val.isActive !== false) {
+          resolve(val);
+        } else {
+          resolve(null);
+        }
+      };
+      req.onerror = () => resolve(null);
+    });
+  } catch {
+    return null;
+  }
+}
 
 interface StaffProfileRow {
   user_id: string;
@@ -44,7 +105,9 @@ export async function fetchStaffProfileByUserId(userId: string): Promise<UserAcc
     throw new Error(`تعذر التحقق من صلاحيات الحساب: ${error.message}`);
   }
   if (!data) return null;
-  return mapProfileRow(data as StaffProfileRow);
+  const profile = mapProfileRow(data as StaffProfileRow);
+  saveCachedStaffProfile(profile).catch(() => {});
+  return profile;
 }
 
 export async function fetchAllStaffProfiles(): Promise<UserAccount[]> {
@@ -128,6 +191,7 @@ export async function signInStaff(email: string, password: string): Promise<User
 }
 
 export async function signOutStaff(): Promise<void> {
+  await clearCachedStaffProfile().catch(() => {});
   if (!isSupabaseConfigured) return;
   const { error } = await supabase.auth.signOut();
   if (error) {

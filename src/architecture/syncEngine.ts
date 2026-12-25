@@ -13,6 +13,7 @@
  */
 
 import { openIndexedDB } from "../utils/indexedDB";
+import { getUnifiedDeviceId } from "../utils/deviceIdentity";
 import {
   HybridLogicalClock,
   compareHLC,
@@ -41,26 +42,13 @@ import { exportUnsyncedWALToJson } from "./emergencyBackup";
 // 1. PERSISTENT CLIENT ID & TIME-BASED TTL ECHO SUPPRESSION
 // --------------------------------------------------------------------------
 
-const CLIENT_ID_STORAGE_KEY = "aiman_device_client_id_v3";
 const LAST_SYNC_TS_KEY = "aiman_last_successful_sync_v3";
 
 export function getOrCreateClientId(): string {
-  if (typeof window === "undefined") return "node_server";
-  let id = localStorage.getItem(CLIENT_ID_STORAGE_KEY);
-  if (!id) {
-    const platform = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent)
-      ? "mobile"
-      : /Macintosh|Windows|Linux/i.test(navigator.userAgent)
-      ? "desktop"
-      : "device";
-    const rand = Math.random().toString(36).substring(2, 8);
-    id = `${platform}_${rand}`;
-    localStorage.setItem(CLIENT_ID_STORAGE_KEY, id);
-  }
-  return id;
+  return getUnifiedDeviceId();
 }
 
-export const CURRENT_CLIENT_ID = getOrCreateClientId();
+export const CURRENT_CLIENT_ID = getUnifiedDeviceId();
 
 /**
  * Time-To-Live (TTL) Deduplication Buffer for Echo Suppression
@@ -340,28 +328,21 @@ export async function executePullFirstReconciliation(
     `[SyncEngine ZombieGuard] Device offline for ${guard.daysOffline} days (> 90 days). Enforcing Pull-First reconciliation!`
   );
 
-  // 1. Emergency Archive uncommitted local WAL records before wiping
+  // 1. Emergency Archive uncommitted local WAL records (read-only snapshot)
   const pendingWAL = getUncommittedWALRecords();
   let archivedCount = 0;
   if (pendingWAL.length > 0) {
     const backup = await exportUnsyncedWALToJson(
       pendingWAL,
       CURRENT_CLIENT_ID,
-      "90_day_long_offline_zombie_protection_pre_reset"
+      "90_day_long_offline_zombie_protection_pre_pull"
     );
     archivedCount = backup.totalRecords;
-    console.log(`[SyncEngine ZombieGuard] Archived ${archivedCount} pending records to emergency storage.`);
+    console.log(`[SyncEngine ZombieGuard] Backed up ${archivedCount} pending records without deleting them.`);
   }
 
-  // 2. Clear uncommitted local WAL to block zombie resurrection writes
-  memoryWALQueue.length = 0;
-  const idb = await getDB();
-  if (idb) {
-    try {
-      const tx = idb.transaction([ARCHITECTURE_DB_CONFIG.stores.WAL], "readwrite");
-      tx.objectStore(ARCHITECTURE_DB_CONFIG.stores.WAL).clear();
-    } catch {}
-  }
+  // 2. Phase 3 Rule: NEVER clear or discard unsent local operations!
+  //    Keep all pending WAL records intact so they are reconciled against fresh server state.
 
   // 3. Pull fresh, authoritative snapshot from cloud
   await onPullFreshSnapshot();
@@ -371,7 +352,7 @@ export async function executePullFirstReconciliation(
 
   return {
     success: true,
-    message: `تم تفعيل بروتوكول Pull-First لحماية المنظومة من إحياء البيانات المحذوفة بعد انقطاع ${guard.daysOffline} يوماً. تم أرشفة ${archivedCount} سجل محلي بأمان.`,
+    message: `تم سحب أحدث نسخة من السيرفر بعد انقطاع ${guard.daysOffline} يوماً مع الاحتفاظ بجميع العمليات غير المرسلة (${archivedCount}) للمراجعة والمزامنة الآمنة.`,
     archivedCount,
   };
 }

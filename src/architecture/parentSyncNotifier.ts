@@ -23,37 +23,77 @@ import {
 import { supabase } from "../utils/supabaseClient";
 import { pushLiveAttendanceEvent } from "../utils/liveEventStream";
 import { shouldSuppressEcho, CURRENT_CLIENT_ID } from "./syncEngine";
+import { openIndexedDB } from "../utils/indexedDB";
+import { ARCHITECTURE_DB_CONFIG } from "./dbSchema";
 
 // --------------------------------------------------------------------------
-// 1. OFFLINE NOTIFICATION QUEUE (PERSISTED LOCALSTORAGE & MEMORY)
+// 1. OFFLINE NOTIFICATION QUEUE (INDEXEDDB & MEMORY — ZERO LOCALSTORAGE)
 // --------------------------------------------------------------------------
 
 const OFFLINE_QUEUE_KEY = "aiman_parent_offline_notifications_v3";
+const NOTIFICATION_STORE = ARCHITECTURE_DB_CONFIG.stores.PARENT_NOTIFICATION_QUEUE;
 let offlineQueue: ParentNotificationEvent[] = [];
 
-function loadOfflineQueue(): ParentNotificationEvent[] {
+async function loadOfflineQueueFromIndexedDB(): Promise<ParentNotificationEvent[]> {
   if (typeof window === "undefined") return [];
-  try {
-    const raw = localStorage.getItem(OFFLINE_QUEUE_KEY);
-    return raw ? JSON.parse(raw) : [];
-  } catch {
-    return [];
-  }
+  const db = await openIndexedDB();
+  if (!db) return [];
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(NOTIFICATION_STORE, "readonly");
+      const req = tx.objectStore(NOTIFICATION_STORE).getAll();
+      req.onsuccess = () => resolve((req.result || []) as ParentNotificationEvent[]);
+      req.onerror = () => resolve([]);
+    } catch {
+      resolve([]);
+    }
+  });
 }
 
 function persistOfflineQueue(queue: ParentNotificationEvent[]): void {
   if (typeof window === "undefined") return;
+  const trimmed = queue.slice(-500);
+  openIndexedDB()
+    .then((db) => {
+      if (!db) return;
+      const tx = db.transaction(NOTIFICATION_STORE, "readwrite");
+      const store = tx.objectStore(NOTIFICATION_STORE);
+      trimmed.forEach((ev) => {
+        if (ev && ev.eventId) store.put(ev);
+      });
+    })
+    .catch((err) => {
+      console.warn("[ParentSyncNotifier] IndexedDB queue persist warning:", err);
+    });
   try {
-    // Keep max 500 recent queued events to avoid localStorage overflow
-    const trimmed = queue.slice(-500);
-    localStorage.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(trimmed));
-  } catch (err) {
-    console.warn("[ParentSyncNotifier] Local storage queue persist warning:", err);
-  }
+    localStorage.removeItem(OFFLINE_QUEUE_KEY);
+  } catch {}
 }
 
 if (typeof window !== "undefined") {
-  offlineQueue = loadOfflineQueue();
+  // One-time migration from legacy localStorage to IndexedDB, then scrub localStorage
+  try {
+    const raw = localStorage.getItem(OFFLINE_QUEUE_KEY);
+    if (raw) {
+      const legacy = JSON.parse(raw);
+      if (Array.isArray(legacy) && legacy.length > 0) {
+        offlineQueue = legacy;
+        persistOfflineQueue(offlineQueue);
+      }
+      localStorage.removeItem(OFFLINE_QUEUE_KEY);
+    }
+  } catch {}
+
+  loadOfflineQueueFromIndexedDB()
+    .then((rows) => {
+      if (rows.length > 0) {
+        const seen = new Set(offlineQueue.map((e) => e.eventId));
+        rows.forEach((r) => {
+          if (r && r.eventId && !seen.has(r.eventId)) offlineQueue.push(r);
+        });
+      }
+    })
+    .catch(() => {});
 }
 
 // --------------------------------------------------------------------------

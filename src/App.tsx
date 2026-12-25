@@ -130,6 +130,7 @@ import {
   onAuthStateChange,
   signOutStaff,
   changeCurrentStaffPassword,
+  loadCachedStaffProfileForOffline,
 } from "./utils/auth";
 import { PrintPDFModal } from "./components/PrintPDFModal";
 import { PrintCardsModal } from "./components/PrintCardsModal";
@@ -137,6 +138,14 @@ import { PendingWhatsAppOutboxModal } from "./components/PendingWhatsAppOutboxMo
 import { MultiDeviceSyncModal } from "./components/MultiDeviceSyncModal";
 import { BulkHomeworkModal } from "./components/BulkHomeworkModal";
 import { HomeworkTrackerTab } from "./components/HomeworkTrackerTab";
+import { SyncStatusBar } from "./components/SyncStatusBar";
+import {
+  subscribeOutboxStatus,
+  getOutboxStatusSnapshot,
+  enqueueOutboxOperation,
+  flushOutbox,
+  type SyncStatusSnapshot,
+} from "./services/offlineOutbox";
 import { pushLiveAttendanceEvent, pushLiveAttendanceBatch } from "./utils/liveEventStream";
 import { CheckCircle2, WifiOff, RefreshCw, X, MessageSquare, Send } from "lucide-react";
 
@@ -178,7 +187,21 @@ export default function App() {
               });
           }
         }
-      } catch (err) {
+      } catch (err: any) {
+        const msg = String(err?.message || err || "");
+        const isOfflineError =
+          (typeof navigator !== "undefined" && !navigator.onLine) ||
+          err instanceof TypeError ||
+          msg.includes("Failed to fetch") ||
+          msg.includes("NetworkError") ||
+          msg.includes("Load failed");
+        if (isOfflineError && session?.user?.id) {
+          const cached = await loadCachedStaffProfileForOffline(session.user.id);
+          if (active && cached) {
+            setCurrentUser(cached);
+            return;
+          }
+        }
         console.error("[Auth] Session profile verification error:", err);
         if (active) setCurrentUser(null);
       } finally {
@@ -210,6 +233,17 @@ export default function App() {
     type: "online-synced" | "offline-mode";
     message: string;
   } | null>(null);
+  const [outboxStatus, setOutboxStatus] = useState<SyncStatusSnapshot>(() => getOutboxStatusSnapshot());
+  const [isOutboxModalOpen, setIsOutboxModalOpen] = useState(false);
+
+  useEffect(() => {
+    const unsubscribeOutbox = subscribeOutboxStatus((snapshot) => {
+      setOutboxStatus(snapshot);
+    });
+    return () => {
+      unsubscribeOutbox();
+    };
+  }, []);
 
   const [isSidebarOpen, setIsSidebarOpen] = useState(() => {
     if (typeof window !== "undefined") {
@@ -1169,21 +1203,45 @@ export default function App() {
         }).catch(() => {});
       }
 
-      // ⚡ Asynchronous Cloud Persistence: non-blocking background write
-      cloudRecordAttendance(
-        cleanBarcode,
-        status,
-        timeIso,
-        fullStudent?.name || `طالب ${cleanBarcode}`,
-        currentUser?.username || "الماسح",
-        fullStudent
-      ).catch((err) => {
-        console.warn("[App] Asynchronous cloud scan error:", err);
+      // ⚡ Durable Local-First Outbox Write (UUID v4, IndexedDB, retry with backoff)
+      enqueueOutboxOperation({
+        entityType: "attendance",
+        action: "upsert",
+        recordKey: `${cleanBarcode}|${todayKey}|${activeSessionSlotId || "auto"}`,
+        payload: {
+          ...(fullStudent?.id ? { student_id: fullStudent.id } : {}),
+          barcode: cleanBarcode,
+          student_name: fullStudent?.name || `طالب ${cleanBarcode}`,
+          date_key: todayKey,
+          session_slot_id: activeSessionSlotId || "auto",
+          time_recorded: timeIso,
+          status,
+          scanned_by: currentUser?.username || "الماسح",
+          deleted_at: null,
+          deleted_by: null,
+        },
+      }).catch((err) => {
+        console.error("[Outbox] Failed to persist offline attendance scan:", err);
       });
+
+      // ⚡ Immediate Cloud Persistence when online (non-blocking background write)
+      if (typeof navigator === "undefined" || navigator.onLine) {
+        cloudRecordAttendance(
+          cleanBarcode,
+          status,
+          timeIso,
+          fullStudent?.name || `طالب ${cleanBarcode}`,
+          currentUser?.username || "الماسح",
+          fullStudent,
+          activeSessionSlotId || "auto"
+        ).catch((err) => {
+          console.warn("[App] Asynchronous cloud scan error (preserved in outbox):", err);
+        });
+      }
     } catch (err: any) {
       console.error("[App] Failed to commit scan attendance:", err);
     }
-  }, [payments, currentUser]);
+  }, [payments, currentUser, activeSessionSlotId]);
 
   // Handler: Manual sync for group attendance session in one single operation
   const handleSyncGroupSession = useCallback(async () => {
@@ -2322,6 +2380,11 @@ export default function App() {
             onOpenPrintAllPDF={() => setPrintModal({ open: true, type: "all" })}
             isSidebarOpen={isSidebarOpen}
             onToggleSidebar={() => setIsSidebarOpen(!isSidebarOpen)}
+            outboxPendingCount={outboxStatus.pendingCount}
+            outboxFailedCount={outboxStatus.failedCount}
+            outboxConflictCount={outboxStatus.conflictCount}
+            lastSuccessfulSyncIso={outboxStatus.lastSyncAtIso}
+            onOpenOutboxModal={() => setIsOutboxModalOpen(true)}
           />
 
           {/* Floating Synchronization Notification Banner */}
@@ -2625,6 +2688,16 @@ export default function App() {
           targetDate={getTodayKey()}
         />
       )}
+
+      {/* Phase 3 Offline Outbox & Conflict Resolution Modal */}
+      <SyncStatusBar
+        isOpen={isOutboxModalOpen}
+        onClose={() => setIsOutboxModalOpen(false)}
+        status={outboxStatus}
+        onAfterSync={() => {
+          flushOutbox(false).catch(() => {});
+        }}
+      />
     </div>
   );
 }

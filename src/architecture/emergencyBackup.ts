@@ -22,6 +22,7 @@ import {
   checkStoragePersistence,
   StoragePersistenceStatus,
 } from "./dbSchema";
+import { openIndexedDB } from "../utils/indexedDB";
 
 export interface EmergencyWALBackup {
   backupId: string;
@@ -46,6 +47,8 @@ export interface StorageHealthInspection {
 }
 
 const EMERGENCY_ARCHIVE_STORAGE_KEY = "aiman_emergency_wal_archive_snapshot";
+const EMERGENCY_BACKUP_STORE = ARCHITECTURE_DB_CONFIG.stores.EMERGENCY_BACKUPS;
+let latestArchivedSnapshotMemory: EmergencyWALBackup | null = null;
 
 // --------------------------------------------------------------------------
 // 1. EXPORT WAL TO JSON
@@ -89,13 +92,23 @@ export async function exportUnsyncedWALToJson(
     },
   };
 
-  // Also save a copy in localStorage as an immediate second safety net
+  // Phase 3: Save emergency archive strictly in IndexedDB (never localStorage)
+  latestArchivedSnapshotMemory = backup;
   try {
+    const db = await openIndexedDB();
+    if (db) {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(EMERGENCY_BACKUP_STORE, "readwrite");
+        tx.objectStore(EMERGENCY_BACKUP_STORE).put(backup);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    }
     if (typeof window !== "undefined") {
-      localStorage.setItem(EMERGENCY_ARCHIVE_STORAGE_KEY, JSON.stringify(backup));
+      localStorage.removeItem(EMERGENCY_ARCHIVE_STORAGE_KEY);
     }
   } catch (e) {
-    console.warn("[EmergencyBackup] LocalStorage mirror write warning:", e);
+    console.warn("[EmergencyBackup] IndexedDB archive write warning:", e);
   }
 
   return backup;
@@ -195,13 +208,20 @@ export function importWALFromJson(jsonString: string): ImportWALResult {
 }
 
 /**
- * Retrieves the last auto-archived emergency snapshot from localStorage if available.
+ * Retrieves the last auto-archived emergency snapshot from memory/legacy cleanup.
  */
 export function getArchivedEmergencySnapshot(): EmergencyWALBackup | null {
+  if (latestArchivedSnapshotMemory) return latestArchivedSnapshotMemory;
   if (typeof window === "undefined") return null;
   try {
     const raw = localStorage.getItem(EMERGENCY_ARCHIVE_STORAGE_KEY);
-    return raw ? JSON.parse(raw) : null;
+    if (raw) {
+      const parsed = JSON.parse(raw) as EmergencyWALBackup;
+      latestArchivedSnapshotMemory = parsed;
+      localStorage.removeItem(EMERGENCY_ARCHIVE_STORAGE_KEY);
+      return parsed;
+    }
+    return null;
   } catch {
     return null;
   }

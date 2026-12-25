@@ -32,6 +32,7 @@ import {
 } from "./syncEngine";
 import { emitParentNotification } from "./parentSyncNotifier";
 import { broadcastPaymentChange, savePaymentToSupabase, deletePaymentFromSupabase } from "../utils/supabaseClient";
+import { openIndexedDB } from "../utils/indexedDB";
 
 // --------------------------------------------------------------------------
 // 1. IN-MEMORY LEDGER CACHE FOR SUB-MILLISECOND READS
@@ -41,40 +42,77 @@ import { broadcastPaymentChange, savePaymentToSupabase, deletePaymentFromSupabas
 const memoryLedger = new Map<string, FinancialLedgerEntry[]>();
 let localSequence = 0;
 
-// Load persisted ledger from localStorage on startup
+// Phase 3: Immutable financial ledger persisted strictly in IndexedDB (never localStorage)
 const LEDGER_STORAGE_KEY = "aiman_immutable_financial_ledger_v3";
+const LEDGER_STORE = ARCHITECTURE_DB_CONFIG.stores.FINANCIAL_LEDGER;
 
-function loadPersistedLedger(): void {
-  if (typeof window === "undefined") return;
-  try {
-    const raw = localStorage.getItem(LEDGER_STORAGE_KEY);
-    if (!raw) return;
-    const list: FinancialLedgerEntry[] = JSON.parse(raw);
-    list.forEach((tx) => {
-      const b = String(tx.studentBarcode).trim();
-      const existing = memoryLedger.get(b) || [];
+function addEntriesToMemory(list: FinancialLedgerEntry[]): void {
+  list.forEach((tx) => {
+    if (!tx || !tx.transactionId || !tx.studentBarcode) return;
+    const b = String(tx.studentBarcode).trim();
+    const existing = memoryLedger.get(b) || [];
+    if (!existing.some((e) => e.transactionId === tx.transactionId)) {
       existing.push(tx);
       memoryLedger.set(b, existing);
-    });
-  } catch (err) {
-    console.warn("[FinancialLedger] Failed to hydrate persisted ledger:", err);
-  }
+    }
+  });
 }
 
 function persistLedgerToDisk(): void {
   if (typeof window === "undefined") return;
+  const allEntries: FinancialLedgerEntry[] = [];
+  memoryLedger.forEach((entries) => allEntries.push(...entries));
+
+  openIndexedDB()
+    .then((db) => {
+      if (!db) return;
+      const tx = db.transaction(LEDGER_STORE, "readwrite");
+      const store = tx.objectStore(LEDGER_STORE);
+      allEntries.forEach((entry) => {
+        if (entry && entry.transactionId) store.put(entry);
+      });
+    })
+    .catch((err) => {
+      console.warn("[FinancialLedger] IndexedDB persist warning:", err);
+    });
+
   try {
-    const allEntries: FinancialLedgerEntry[] = [];
-    memoryLedger.forEach((entries) => allEntries.push(...entries));
-    // Keep max 2000 entries locally in localStorage, full log in IndexedDB & cloud
-    localStorage.setItem(LEDGER_STORAGE_KEY, JSON.stringify(allEntries.slice(-2000)));
+    localStorage.removeItem(LEDGER_STORAGE_KEY);
+  } catch {}
+}
+
+async function hydrateLedgerFromIndexedDB(): Promise<void> {
+  if (typeof window === "undefined") return;
+  const db = await openIndexedDB();
+  if (!db) return;
+  try {
+    const rows = await new Promise<FinancialLedgerEntry[]>((resolve) => {
+      const tx = db.transaction(LEDGER_STORE, "readonly");
+      const req = tx.objectStore(LEDGER_STORE).getAll();
+      req.onsuccess = () => resolve((req.result || []) as FinancialLedgerEntry[]);
+      req.onerror = () => resolve([]);
+    });
+    addEntriesToMemory(rows);
   } catch (err) {
-    console.warn("[FinancialLedger] LocalStorage quota limit reached for ledger:", err);
+    console.warn("[FinancialLedger] Failed to hydrate ledger from IndexedDB:", err);
   }
 }
 
 if (typeof window !== "undefined") {
-  loadPersistedLedger();
+  // One-time migration from legacy localStorage to IndexedDB, then scrub localStorage
+  try {
+    const raw = localStorage.getItem(LEDGER_STORAGE_KEY);
+    if (raw) {
+      const list: FinancialLedgerEntry[] = JSON.parse(raw);
+      if (Array.isArray(list) && list.length > 0) {
+        addEntriesToMemory(list);
+        persistLedgerToDisk();
+      }
+      localStorage.removeItem(LEDGER_STORAGE_KEY);
+    }
+  } catch {}
+
+  hydrateLedgerFromIndexedDB().catch(() => {});
 }
 
 // --------------------------------------------------------------------------

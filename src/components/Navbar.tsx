@@ -48,6 +48,11 @@ interface NavbarProps {
   isSidebarOpen?: boolean;
   onToggleSidebar?: () => void;
   realtimeStatus?: { status: string; connectedPeersCount: number };
+  outboxPendingCount?: number;
+  outboxFailedCount?: number;
+  outboxConflictCount?: number;
+  lastSuccessfulSyncIso?: string | null;
+  onOpenOutboxModal?: () => void;
 }
 
 export const Navbar: React.FC<NavbarProps> = React.memo(({
@@ -74,7 +79,25 @@ export const Navbar: React.FC<NavbarProps> = React.memo(({
   isSidebarOpen = true,
   onToggleSidebar,
   realtimeStatus,
+  outboxPendingCount = 0,
+  outboxFailedCount = 0,
+  outboxConflictCount = 0,
+  lastSuccessfulSyncIso = null,
+  onOpenOutboxModal,
 }) => {
+  const totalOutboxAttention = outboxPendingCount + outboxFailedCount + outboxConflictCount;
+  const formattedLastSync = lastSuccessfulSyncIso
+    ? (() => {
+        try {
+          return new Date(lastSuccessfulSyncIso).toLocaleTimeString("ar-EG", {
+            hour: "2-digit",
+            minute: "2-digit",
+          });
+        } catch {
+          return null;
+        }
+      })()
+    : null;
   return (
     <header className="no-print bg-[#070c1e] border-b border-indigo-500/15 px-4 md:px-8 py-3 flex flex-wrap items-center justify-between gap-4 sticky top-0 z-30 shadow-2xl">
       {/* Brand & Teacher Logo */}
@@ -288,6 +311,35 @@ export const Navbar: React.FC<NavbarProps> = React.memo(({
                 : "وضع الأوفلاين"}
             </span>
           </button>
+
+          {onOpenOutboxModal && (
+            <button
+              onClick={onOpenOutboxModal}
+              className={`flex items-center gap-1.5 px-3 py-2 rounded-2xl text-xs font-bold border transition-all cursor-pointer ${
+                outboxFailedCount > 0 || outboxConflictCount > 0
+                  ? "bg-rose-500/20 text-rose-200 border-rose-500/50 hover:bg-rose-500/30"
+                  : outboxPendingCount > 0
+                  ? "bg-amber-500/20 text-amber-200 border-amber-500/50 hover:bg-amber-500/30"
+                  : "bg-slate-900/80 text-slate-300 border-slate-700 hover:border-indigo-500/50"
+              }`}
+              title={`طابور المزامنة — معلق: ${outboxPendingCount} | فشل: ${outboxFailedCount} | تعارض: ${outboxConflictCount}${
+                formattedLastSync ? ` | آخر مزامنة: ${formattedLastSync}` : ""
+              }`}
+            >
+              <span className="font-mono text-[11px] font-black">{totalOutboxAttention}</span>
+              <span className="hidden xl:inline font-tajawal text-[11px]">
+                {outboxConflictCount > 0
+                  ? "تعارض"
+                  : outboxFailedCount > 0
+                  ? "فشل"
+                  : outboxPendingCount > 0
+                  ? "معلق"
+                  : formattedLastSync
+                  ? `آخر: ${formattedLastSync}`
+                  : "الطابور"}
+              </span>
+            </button>
+          )}
         </div>
 
         {/* Voice Announcement Audio Toggle */}

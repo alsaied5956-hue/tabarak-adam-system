@@ -779,28 +779,27 @@ let diskSaveTimeout: ReturnType<typeof setTimeout> | null = null;
 let latestDataForDiskSave: SystemData | null = null;
 
 function performDiskPersist(clonedData: SystemData) {
-  if (typeof window === "undefined" || typeof localStorage === "undefined") {
+  if (typeof window === "undefined") {
     return;
   }
 
-  // Durable local persistence in LocalStorage and IndexedDB ensures 0ms startup and zero data loss on page refresh
-  try {
-    const compacted = compactSystemPayload(clonedData);
-    const serialized = JSON.stringify(compacted);
-    localStorage.setItem(STORAGE_KEY, serialized);
-    saveSnapshotToIndexedDB(STORAGE_KEY, clonedData).catch(() => {});
-  } catch (err: any) {
-    cleanupLegacyStorageKeys();
+  // Phase 3 Offline Guarantee: Store student, attendance & payment snapshots strictly in IndexedDB.
+  // Never write student blobs into localStorage.
+  saveSnapshotToIndexedDB(STORAGE_KEY, clonedData).catch((err) => {
+    console.warn("[Storage Engine] IndexedDB snapshot persist failed:", err);
+  });
 
+  if (typeof localStorage !== "undefined") {
     try {
-      const leanData = createLeanSystemCache(clonedData);
-      const leanCompacted = compactSystemPayload(leanData);
-      const leanSerialized = JSON.stringify(leanCompacted);
-      localStorage.setItem(STORAGE_KEY, leanSerialized);
-      saveSnapshotToIndexedDB(STORAGE_KEY, clonedData).catch(() => {});
-    } catch (err2: any) {
-      console.warn("[Storage Engine] LocalStorage quota limit; persisted safely in IndexedDB and memory.");
-      saveSnapshotToIndexedDB(STORAGE_KEY, clonedData).catch(() => {});
+      localStorage.removeItem(STORAGE_KEY);
+      localStorage.removeItem("center_offline_pending_data");
+      localStorage.removeItem("center_data");
+      localStorage.removeItem("aiman_system_data");
+      localStorage.removeItem("center_payments");
+      localStorage.removeItem("payments");
+      localStorage.removeItem("aiman_payments");
+    } catch {
+      // Ignore storage access restrictions
     }
   }
 }
@@ -3248,7 +3247,8 @@ export function saveGroupPricesData(groupPrices: Record<GradeName, number>): voi
 }
 
 export function saveUsersData(usersList: UserAccount[]): void {
-  // Phase 1 Security: staff accounts are authoritative in Supabase staff_profiles; never sync plaintext user lists to legacy cloud blobs.
+  // Phase 1 & 3 Security: staff accounts are authoritative in Supabase staff_profiles;
+  // persist non-password snapshot strictly in IndexedDB (never localStorage).
   const sanitized: UserAccount[] = usersList.map(({ id, username, email, displayName, role, permissions, isActive }) => ({
     id,
     username,
@@ -3260,10 +3260,14 @@ export function saveUsersData(usersList: UserAccount[]): void {
   }));
   const current = loadLocalData();
   const updated: SystemData = { ...current, usersList: sanitized, updatedAt: Date.now() };
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(updated));
-  } catch {
-    // Ignore quota errors
+  memoryCachedData = updated;
+  saveSnapshotToIndexedDB(STORAGE_KEY, updated).catch(() => {});
+  if (typeof localStorage !== "undefined") {
+    try {
+      localStorage.removeItem(STORAGE_KEY);
+    } catch {
+      // Ignore storage access restrictions
+    }
   }
 }
 

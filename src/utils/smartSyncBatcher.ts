@@ -53,12 +53,19 @@ let nextFlushEpoch: number = Date.now() + AUTO_FLUSH_INTERVAL_MS;
 let lastBatchFlushIso: string | null = null;
 const batchStatusListeners: Array<(status: BatchQueueStatus) => void> = [];
 
-// Initialize queue from local persistence
+// Initialize queue from IndexedDB (and migrate any legacy localStorage queue once, then delete it)
 if (typeof window !== "undefined") {
   try {
     const raw = localStorage.getItem(STORAGE_QUEUE_KEY);
     if (raw) {
-      inMemoryQueue = JSON.parse(raw);
+      const legacyOps = JSON.parse(raw) as QueuedOperation[];
+      if (Array.isArray(legacyOps) && legacyOps.length > 0) {
+        inMemoryQueue = legacyOps;
+        legacyOps.forEach((op) => {
+          saveOperationToIndexedDB(op).catch(() => {});
+        });
+      }
+      localStorage.removeItem(STORAGE_QUEUE_KEY);
     }
   } catch {
     inMemoryQueue = [];
@@ -71,7 +78,6 @@ if (typeof window !== "undefined") {
       const newlyAdded = indexedOps.filter((o) => !existingIds.has(o.id)) as QueuedOperation[];
       if (newlyAdded.length > 0) {
         inMemoryQueue = [...inMemoryQueue, ...newlyAdded];
-        persistQueueLocally();
         notifyBatchStatus();
       }
     }
@@ -107,12 +113,9 @@ function startAutoFlushSchedule() {
 
 function persistQueueLocally() {
   if (typeof window === "undefined") return;
+  // Phase 3: Queue is persisted strictly in IndexedDB (never localStorage).
   try {
-    if (typeof navigator !== "undefined" && !navigator.onLine && inMemoryQueue.length > 0) {
-      localStorage.setItem(STORAGE_QUEUE_KEY, JSON.stringify(inMemoryQueue));
-    } else {
-      localStorage.removeItem(STORAGE_QUEUE_KEY);
-    }
+    localStorage.removeItem(STORAGE_QUEUE_KEY);
   } catch {}
 }
 
