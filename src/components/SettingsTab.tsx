@@ -1,7 +1,31 @@
 import React, { useState, useEffect } from "react";
 import { UserAccount, GradeName, GRADE_ORDER } from "../types";
 import { DEFAULT_GRADE_PRICES, getWhatsAppMode, setWhatsAppMode } from "../utils/helpers";
-import { KeyRound, Tag, ShieldCheck, CheckCircle, MessageSquare, Globe, Smartphone, Sun, Moon, Palette, ExternalLink, Sparkles } from "lucide-react";
+import {
+  KeyRound,
+  Tag,
+  ShieldCheck,
+  CheckCircle,
+  MessageSquare,
+  Globe,
+  Smartphone,
+  Sun,
+  Moon,
+  Palette,
+  ExternalLink,
+  Sparkles,
+  Download,
+  Lock,
+  FileCheck2,
+  AlertTriangle,
+} from "lucide-react";
+import {
+  exportFullBackupFromSupabase,
+  encryptBackupInBrowser,
+  decryptAndVerifyBackupFile,
+  triggerJsonDownload,
+  type BackupVerificationReport,
+} from "../utils/backupExporter";
 
 interface SettingsTabProps {
   currentUser: UserAccount;
@@ -43,6 +67,86 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   const [priceInput, setPriceInput] = useState<number>(
     groupPrices["الصف الرابع الابتدائي"] ?? DEFAULT_GRADE_PRICES["الصف الرابع الابتدائي"] ?? 100
   );
+
+  // Admin Backup & Verification State (Phase 4)
+  const [backupPass, setBackupPass] = useState("");
+  const [backupPassConfirm, setBackupPassConfirm] = useState("");
+  const [verifyPass, setVerifyPass] = useState("");
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [backupStatus, setBackupStatus] = useState<{ type: "ok" | "err" | "info"; text: string } | null>(null);
+  const [verifyReport, setVerifyReport] = useState<BackupVerificationReport | null>(null);
+
+  const handleEncryptedBackupDownload = async () => {
+    setBackupStatus(null);
+    if (backupPass.length < 10) {
+      setBackupStatus({ type: "err", text: "كلمة سر تشفير النسخة لازم تكون 10 أحرف على الأقل." });
+      return;
+    }
+    if (backupPass !== backupPassConfirm) {
+      setBackupStatus({ type: "err", text: "كلمتا سر التشفير غير متطابقتين." });
+      return;
+    }
+    setBackupBusy(true);
+    try {
+      const payload = await exportFullBackupFromSupabase((msg) =>
+        setBackupStatus({ type: "info", text: msg })
+      );
+      setBackupStatus({ type: "info", text: "جارٍ تشفير النسخة الاحتياطية (AES-256-GCM)..." });
+      const envelope = await encryptBackupInBrowser(payload, backupPass);
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+      triggerJsonDownload(envelope, `ms_eman_backup_${stamp}.enc.json`);
+      setBackupPass("");
+      setBackupPassConfirm("");
+      setBackupStatus({
+        type: "ok",
+        text: `تم تحميل النسخة المشفرة بنجاح (${payload.manifest.totalRows} سجل). احتفظ بكلمة السر في مكان آمن.`,
+      });
+    } catch (err: any) {
+      setBackupStatus({ type: "err", text: err?.message || "فشل تصدير النسخة المشفرة." });
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+
+  const handlePlainBackupDownload = async () => {
+    setBackupStatus(null);
+    setBackupBusy(true);
+    try {
+      const payload = await exportFullBackupFromSupabase((msg) =>
+        setBackupStatus({ type: "info", text: msg })
+      );
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+      triggerJsonDownload(payload, `ms_eman_backup_${stamp}.json`);
+      setBackupStatus({
+        type: "ok",
+        text: `تم تحميل نسخة JSON غير مشفرة (${payload.manifest.totalRows} سجل) — احفظها في مكان خاص ولا تشاركها.`,
+      });
+    } catch (err: any) {
+      setBackupStatus({ type: "err", text: err?.message || "فشل تصدير النسخة الاحتياطية." });
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+
+  const handleVerifyBackupFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    setVerifyReport(null);
+    setBackupStatus({ type: "info", text: "جارٍ فحص سلامة ملف النسخة الاحتياطية..." });
+    try {
+      const text = await file.text();
+      const report = await decryptAndVerifyBackupFile(text, verifyPass);
+      setVerifyReport(report);
+      setBackupStatus(
+        report.ok
+          ? { type: "ok", text: `النسخة سليمة وجاهزة للاسترجاع (${report.totalRows} سجل).` }
+          : { type: "err", text: "فشل التحقق من سلامة الملف. راجع تفاصيل الفحص بالأسفل." }
+      );
+    } catch (err: any) {
+      setBackupStatus({ type: "err", text: err?.message || "تعذر قراءة الملف." });
+    }
+  };
 
   const handlePasswordSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -358,6 +462,149 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           </button>
         </form>
       </div>
+
+      {/* Admin-Only Backup & Verification Card (Phase 4) */}
+      {currentUser.role === "admin" && (
+        <div className="glass-panel border border-emerald-500/30 p-6 md:p-8 rounded-3xl shadow-2xl space-y-5 font-tajawal">
+          <div className="flex items-center gap-3.5 pb-4 border-b border-indigo-500/20">
+            <div className="w-12 h-12 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 flex items-center justify-center shadow-md">
+              <ShieldCheck className="w-6 h-6" />
+            </div>
+            <div>
+              <h2 className="text-xl font-bold font-fancy text-emerald-300">
+                النسخ الاحتياطي المشفر والتحقق من السلامة
+              </h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                تصدير كامل لجميع الجداول (بدون أي حد أقصى للصفوف) وتشفير AES-256-GCM داخل المتصفح
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs font-bold">
+            <div className="space-y-1.5">
+              <label className="text-slate-300">كلمة سر تشفير النسخة (10+ أحرف)</label>
+              <input
+                type="password"
+                value={backupPass}
+                onChange={(e) => setBackupPass(e.target.value)}
+                placeholder="••••••••••"
+                className="w-full bg-[#080d1e] border border-indigo-500/30 text-slate-100 px-4 py-2.5 rounded-2xl outline-none focus:border-emerald-400"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <label className="text-slate-300">تأكيد كلمة سر التشفير</label>
+              <input
+                type="password"
+                value={backupPassConfirm}
+                onChange={(e) => setBackupPassConfirm(e.target.value)}
+                placeholder="••••••••••"
+                className="w-full bg-[#080d1e] border border-indigo-500/30 text-slate-100 px-4 py-2.5 rounded-2xl outline-none focus:border-emerald-400"
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-wrap gap-3">
+            <button
+              type="button"
+              disabled={backupBusy}
+              onClick={handleEncryptedBackupDownload}
+              className="flex items-center gap-2 px-5 py-3 rounded-2xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-black text-xs cursor-pointer transition-all"
+            >
+              <Lock className="w-4 h-4" />
+              <span>تحميل نسخة مشفرة (.enc.json)</span>
+            </button>
+            <button
+              type="button"
+              disabled={backupBusy}
+              onClick={handlePlainBackupDownload}
+              className="flex items-center gap-2 px-5 py-3 rounded-2xl bg-slate-800 hover:bg-slate-700 border border-amber-500/40 text-amber-300 disabled:opacity-50 font-bold text-xs cursor-pointer transition-all"
+            >
+              <Download className="w-4 h-4" />
+              <span>نسخة JSON غير مشفرة</span>
+            </button>
+          </div>
+
+          <div className="pt-3 border-t border-slate-800 space-y-3">
+            <div className="flex items-center gap-2 text-xs font-bold text-indigo-300">
+              <FileCheck2 className="w-4 h-4" />
+              <span>فحص سلامة ملف نسخة احتياطية (قراءة فقط — لا يعدّل البيانات الحية)</span>
+            </div>
+            <div className="flex flex-col sm:flex-row gap-3">
+              <input
+                type="password"
+                value={verifyPass}
+                onChange={(e) => setVerifyPass(e.target.value)}
+                placeholder="كلمة سر فك التشفير (لو الملف .enc.json)"
+                className="flex-1 bg-[#080d1e] border border-indigo-500/30 text-slate-100 px-4 py-2.5 rounded-2xl text-xs outline-none focus:border-indigo-400"
+              />
+              <label className="flex items-center justify-center gap-2 px-5 py-2.5 rounded-2xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold cursor-pointer">
+                <FileCheck2 className="w-4 h-4" />
+                <span>اختر ملف للفحص</span>
+                <input
+                  type="file"
+                  accept=".json,application/json"
+                  onChange={handleVerifyBackupFile}
+                  className="hidden"
+                />
+              </label>
+            </div>
+          </div>
+
+          {backupStatus && (
+            <div
+              className={`px-4 py-3 rounded-2xl text-xs font-bold border flex items-center gap-2 ${
+                backupStatus.type === "ok"
+                  ? "bg-emerald-950/50 border-emerald-500/40 text-emerald-200"
+                  : backupStatus.type === "err"
+                  ? "bg-rose-950/50 border-rose-500/40 text-rose-200"
+                  : "bg-indigo-950/50 border-indigo-500/40 text-indigo-200"
+              }`}
+            >
+              {backupStatus.type === "ok" ? (
+                <CheckCircle className="w-4 h-4 shrink-0" />
+              ) : (
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+              )}
+              <span>{backupStatus.text}</span>
+            </div>
+          )}
+
+          {verifyReport && (
+            <div className="p-4 rounded-2xl bg-[#080d1e] border border-slate-700 text-xs space-y-2">
+              <div className="flex items-center justify-between font-bold">
+                <span className={verifyReport.ok ? "text-emerald-400" : "text-rose-400"}>
+                  {verifyReport.ok ? "✅ الفحص ناجح" : "❌ الفحص اكتشف أخطاء"}
+                </span>
+                <span className="text-slate-400 font-mono">
+                  {verifyReport.wasEncrypted ? "مشفّر (AES-256-GCM)" : "JSON غير مشفّر"} • {verifyReport.totalRows} صف
+                </span>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 font-mono text-[11px] text-slate-300">
+                {Object.entries(verifyReport.rowCounts).map(([t, c]) => (
+                  <div key={t} className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800 flex justify-between">
+                    <span>{t}</span>
+                    <span className="text-amber-300 font-bold">{c}</span>
+                  </div>
+                ))}
+              </div>
+              {verifyReport.errors.length > 0 && (
+                <ul className="list-disc pr-5 text-rose-300 space-y-1">
+                  {verifyReport.errors.map((err, i) => (
+                    <li key={i}>{err}</li>
+                  ))}
+                </ul>
+              )}
+              {verifyReport.warnings.length > 0 && (
+                <ul className="list-disc pr-5 text-amber-300 space-y-1">
+                  {verifyReport.warnings.map((w, i) => (
+                    <li key={i}>{w}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* External System Link Card */}
       <div className="glass-panel border border-amber-500/40 p-6 md:p-8 rounded-3xl shadow-2xl space-y-4">

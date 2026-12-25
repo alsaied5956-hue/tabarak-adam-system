@@ -9,4 +9,7 @@ firestore_backup_raw.json
 !.env.example
 exports/
 data/
-
+backups/
+*.dump
+*.enc
+*.sql.gz

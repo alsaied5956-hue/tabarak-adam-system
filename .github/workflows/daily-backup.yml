@@ -1,0 +1,84 @@
+name: Daily Encrypted Supabase Backup
+
+on:
+  schedule:
+    # 02:00 UTC daily (04:00 AM Cairo time)
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  encrypted-backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install PostgreSQL client & OpenSSL
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends postgresql-client openssl
+
+      - name: Validate required secrets exist
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+          BACKUP_PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
+        run: |
+          if [ -z "$SUPABASE_DB_URL" ]; then
+            echo "::error::Missing SUPABASE_DB_URL repository secret."
+            exit 1
+          fi
+          if [ -z "$BACKUP_PASSPHRASE" ] || [ "${#BACKUP_PASSPHRASE}" -lt 10 ]; then
+            echo "::error::Missing BACKUP_PASSPHRASE secret (minimum 10 characters)."
+            exit 1
+          fi
+
+      - name: Run pg_dump (custom format) & encrypt with AES-256-CBC PBKDF2
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+          BACKUP_PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          mkdir -p backups
+          STAMP=$(date -u +"%Y%m%dT%H%M%SZ")
+          DUMP_FILE="backups/supabase_${STAMP}.dump"
+          ENC_FILE="${DUMP_FILE}.enc"
+          SUM_FILE="${ENC_FILE}.sha256"
+
+          pg_dump --format=custom --no-owner --no-privileges --schema=public "$SUPABASE_DB_URL" -f "$DUMP_FILE"
+          openssl enc -aes-256-cbc -salt -pbkdf2 -iter 200000 \
+            -in "$DUMP_FILE" \
+            -out "$ENC_FILE" \
+            -pass env:BACKUP_PASSPHRASE
+
+          # Immediately remove unencrypted dump from runner disk
+          rm -f "$DUMP_FILE"
+
+          sha256sum "$ENC_FILE" > "$SUM_FILE"
+
+          # Verify decryption & pg_restore table-of-contents readability without touching live DB
+          TEST_DUMP=$(mktemp)
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 \
+            -in "$ENC_FILE" \
+            -out "$TEST_DUMP" \
+            -pass env:BACKUP_PASSPHRASE
+          pg_restore --list "$TEST_DUMP" > "backups/toc_${STAMP}.txt"
+          rm -f "$TEST_DUMP"
+
+          echo "Encrypted backup verified. Tables/objects in TOC:"
+          grep -c "TABLE " "backups/toc_${STAMP}.txt" || true
+
+      - name: Upload encrypted backup artifact (30-day retention, private repo)
+        uses: actions/upload-artifact@v4
+        with:
+          name: supabase-encrypted-backup-${{ github.run_id }}
+          path: |
+            backups/*.enc
+            backups/*.sha256
+            backups/toc_*.txt
+          retention-days: 30
+          if-no-files-found: error
