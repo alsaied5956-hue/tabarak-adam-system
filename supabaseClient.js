@@ -1,33 +1,9 @@
 /**
- * supabaseClient.js (Supabase Client v2)
- * High-performance, zero-latency integration for Educational Management System
- * Supports both NPM imports in Vite/Codespaces and direct ESM/CDN browser usage.
+ * DEPRECATED legacy root file.
+ * The single authoritative Supabase client is src/utils/supabaseClient.ts.
+ * Re-exported here only to avoid breaking any external legacy reference.
  */
-
-import { createClient } from "@supabase/supabase-js";
-
-// 1. Configuration & Initialization
-const SUPABASE_URL =
-  (typeof import.meta !== "undefined" && import.meta.env?.VITE_SUPABASE_URL) ||
-  (typeof process !== "undefined" && process.env?.VITE_SUPABASE_URL) ||
-  "https://lzdvmzumwuqycwdecaan.supabase.co";
-
-const SUPABASE_ANON_KEY =
-  (typeof import.meta !== "undefined" && import.meta.env?.VITE_SUPABASE_ANON_KEY) ||
-  (typeof process !== "undefined" && process.env?.VITE_SUPABASE_ANON_KEY) ||
-  "sb_publishable_B2ATdO71x3VxvOL18ATZtA_bupiDf3l";
-
-export const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
-  auth: {
-    persistSession: true,
-    autoRefreshToken: true,
-  },
-  realtime: {
-    params: {
-      eventsPerSecond: 20, // Tuned for 10-20 barcode scans/minute burst speed
-    },
-  },
-});
+export { supabase } from "./src/utils/supabaseClient";
 
 // Helper to format today's date in YYYY-MM-DD
 export function getTodayKey() {

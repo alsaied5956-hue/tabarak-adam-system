@@ -8,7 +8,7 @@ interface SettingsTabProps {
   groupPrices: Record<GradeName, number>;
   theme?: "dark" | "light";
   onToggleTheme?: () => void;
-  onChangePassword: (newPass: string) => void;
+  onChangePassword: (currentPass: string, newPass: string) => Promise<void>;
   onUpdateGroupPrice: (grade: GradeName, newPrice: number) => void;
 }
 
@@ -24,6 +24,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   const [currentPass, setCurrentPass] = useState("");
   const [newPass, setNewPass] = useState("");
   const [confirmPass, setConfirmPass] = useState("");
+  const [isChangingPass, setIsChangingPass] = useState(false);
 
   // WhatsApp Mode State
   const [waMode, setWaMode] = useState<"web" | "app">("web");
@@ -43,26 +44,29 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     groupPrices["الصف الرابع الابتدائي"] ?? DEFAULT_GRADE_PRICES["الصف الرابع الابتدائي"] ?? 100
   );
 
-  const handlePasswordSubmit = (e: React.FormEvent) => {
+  const handlePasswordSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (currentPass !== currentUser.pass) {
-      alert("❌ كلمة المرور الحالية غير صحيحة!");
-      return;
-    }
     if (newPass !== confirmPass) {
       alert("⚠️ كلمة المرور الجديدة وتأكيدها غير متطابقين!");
       return;
     }
-    if (!newPass.trim()) {
-      alert("⚠️ لا يمكن ترك كلمة المرور فارغة!");
+    if (!newPass.trim() || newPass.trim().length < 8) {
+      alert("⚠️ يجب ألا تقل كلمة المرور الجديدة عن 8 أحرف!");
       return;
     }
 
-    onChangePassword(newPass.trim());
-    alert("✅ تم تغيير كلمة المرور بنجاح ومزامنتها سحابياً!");
-    setCurrentPass("");
-    setNewPass("");
-    setConfirmPass("");
+    setIsChangingPass(true);
+    try {
+      await onChangePassword(currentPass, newPass.trim());
+      alert("✅ تم تغيير كلمة المرور بنجاح عبر Supabase Auth!");
+      setCurrentPass("");
+      setNewPass("");
+      setConfirmPass("");
+    } catch (err: any) {
+      alert(`❌ ${err?.message || "فشل تغيير كلمة المرور."}`);
+    } finally {
+      setIsChangingPass(false);
+    }
   };
 
   const handleGradeSelect = (grade: GradeName) => {
@@ -217,9 +221,10 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
           <button
             type="submit"
-            className="px-6 py-3 rounded-2xl bg-gradient-to-r from-amber-400 via-amber-300 to-yellow-200 hover:from-amber-300 hover:to-yellow-100 text-slate-950 font-black text-xs shadow-lg shadow-amber-500/20 transition-all cursor-pointer"
+            disabled={isChangingPass}
+            className="px-6 py-3 rounded-2xl bg-gradient-to-r from-amber-400 via-amber-300 to-yellow-200 hover:from-amber-300 hover:to-yellow-100 disabled:opacity-50 disabled:cursor-not-allowed text-slate-950 font-black text-xs shadow-lg shadow-amber-500/20 transition-all cursor-pointer"
           >
-            تحديث كلمة المرور 🔒
+            {isChangingPass ? "جاري التحديث..." : "تحديث كلمة المرور 🔒"}
           </button>
         </form>
       </div>

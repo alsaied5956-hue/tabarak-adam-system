@@ -1,4 +1,5 @@
 import { Student } from "../types";
+import { getUnifiedDeviceId } from "./deviceIdentity";
 
 export interface StudentDiagnosticResult {
   studentName: string;
@@ -38,15 +39,7 @@ export interface AiHealthStatus {
  * Ensures session and device isolation across multiple devices / browser tabs
  */
 export function getDeviceId(): string {
-  if (typeof window === "undefined" || typeof localStorage === "undefined") {
-    return "server_device";
-  }
-  let deviceId = localStorage.getItem("aiman_device_id");
-  if (!deviceId) {
-    deviceId = `dev_${Math.random().toString(36).substring(2, 9)}_${Date.now()}`;
-    localStorage.setItem("aiman_device_id", deviceId);
-  }
-  return deviceId;
+  return getUnifiedDeviceId();
 }
 
 export function getSessionId(): string {

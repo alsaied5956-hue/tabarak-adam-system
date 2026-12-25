@@ -14,44 +14,23 @@
 
 import { DeviceEntryExitEvent, DeviceInfo, EntryExitType } from "../types";
 import { checkIsLocalServerHubAvailable } from "./storage";
+import { getUnifiedDeviceId, setUnifiedDeviceId } from "./deviceIdentity";
 
-const STORAGE_DEVICE_ID_KEY = "app_persistent_device_id";
 const STORAGE_DEVICE_NAME_KEY = "app_persistent_device_name";
 const STORAGE_DEVICE_LOC_KEY = "app_persistent_device_location";
 
 /**
  * Get or initialize a permanent Unique Identifier for this device.
- * Unlike memory-only random IDs, this persists across reloads and tab restarts.
  */
 export function getPersistentDeviceId(): string {
-  if (typeof window === "undefined") return "server_instance";
-
-  try {
-    let id = localStorage.getItem(STORAGE_DEVICE_ID_KEY);
-    if (!id || id.trim() === "") {
-      id = "dev_" + Math.random().toString(36).substring(2, 9) + "_" + Date.now().toString(36);
-      localStorage.setItem(STORAGE_DEVICE_ID_KEY, id);
-    }
-    // Also attach to window for fast in-memory access
-    (window as any).__AIMAN_PERSISTENT_DEVICE_ID = id;
-    return id;
-  } catch {
-    return "dev_fallback_" + Date.now().toString(36);
-  }
+  return getUnifiedDeviceId();
 }
 
 /**
  * Set a custom Device ID (e.g. "GATE_NORTH_01" or physical scanner ID)
  */
 export function setPersistentDeviceId(newId: string): void {
-  if (typeof window === "undefined") return;
-  try {
-    const cleaned = String(newId).trim();
-    if (cleaned) {
-      localStorage.setItem(STORAGE_DEVICE_ID_KEY, cleaned);
-      (window as any).__AIMAN_PERSISTENT_DEVICE_ID = cleaned;
-    }
-  } catch {}
+  setUnifiedDeviceId(newId);
 }
 
 export function getPersistentDeviceName(): string {

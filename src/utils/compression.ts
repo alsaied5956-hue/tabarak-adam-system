@@ -32,8 +32,23 @@ function base64ToArrayBuffer(base64: string): ArrayBuffer {
   return bytes.buffer;
 }
 
-const STATUS_TO_CODE: Record<string, number> = { "حضور": 1, "غائب": 2, "تأخير": 3, "إذن": 4 };
-const CODE_TO_STATUS: Record<number, string> = { 1: "حضور", 2: "غائب", 3: "تأخير", 4: "إذن" };
+const STATUS_TO_CODE: Record<string, number> = {
+  "حضور": 1,
+  "غائب": 2,
+  "غياب": 2,
+  "تأخير": 3,
+  "إذن": 4,
+  "معوض": 5,
+  "عوض الحصة": 5,
+  "تم تعويض اليوم": 5,
+};
+const CODE_TO_STATUS: Record<number, string> = {
+  1: "حضور",
+  2: "غائب",
+  3: "تأخير",
+  4: "إذن",
+  5: "معوض",
+};
 
 function compactStudent(s: any): any {
   if (!s || typeof s !== "object") return s;
@@ -50,7 +65,11 @@ function compactStudent(s: any): any {
   if (s.totalAttendanceDays) c.ad = s.totalAttendanceDays;
   if (s.totalAbsentDays) c.abd = s.totalAbsentDays;
   if (Array.isArray(s.totalExamScores) && s.totalExamScores.length > 0) c.es = s.totalExamScores;
-  if (Array.isArray(s.homeworkLogs) && s.homeworkLogs.length > 0) c.hw = s.homeworkLogs;
+  if (s.homeworkLogs && typeof s.homeworkLogs === "object" && !Array.isArray(s.homeworkLogs) && Object.keys(s.homeworkLogs).length > 0) {
+    c.hw = s.homeworkLogs;
+  } else if (Array.isArray(s.homeworkLogs) && s.homeworkLogs.length > 0) {
+    c.hw = s.homeworkLogs;
+  }
   if (Array.isArray(s.examHistory) && s.examHistory.length > 0) c.eh = s.examHistory;
   if (s.customMonthlyFee !== undefined) c.fee = s.customMonthlyFee;
   if (s.discountReason) c.dr = s.discountReason;
@@ -76,7 +95,12 @@ function hydrateStudent(raw: any): any {
     totalAttendanceDays: Number(raw.ad || 0),
     totalAbsentDays: Number(raw.abd || 0),
     totalExamScores: Array.isArray(raw.es) ? raw.es : [],
-    homeworkLogs: Array.isArray(raw.hw) ? raw.hw : Array.isArray(raw.homeworkLogs) ? raw.homeworkLogs : undefined,
+    homeworkLogs:
+      raw.hw && typeof raw.hw === "object" && !Array.isArray(raw.hw)
+        ? raw.hw
+        : raw.homeworkLogs && typeof raw.homeworkLogs === "object" && !Array.isArray(raw.homeworkLogs)
+        ? raw.homeworkLogs
+        : undefined,
     examHistory: Array.isArray(raw.eh) ? raw.eh : Array.isArray(raw.examHistory) ? raw.examHistory : undefined,
     customMonthlyFee: raw.fee,
     discountReason: raw.dr,

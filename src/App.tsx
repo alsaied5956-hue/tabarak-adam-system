@@ -52,6 +52,7 @@ import {
   isStudentPaid,
   getPairedAlternateDateKey,
   checkStudentCompensationForDate,
+  computeStudentAttendanceTotals,
 } from "./utils/helpers";
 import {
   subscribeToGroupFinished,
@@ -121,6 +122,15 @@ import { ManageStudentsTab } from "./components/ManageStudentsTab";
 import { UsersTab } from "./components/UsersTab";
 import { SettingsTab } from "./components/SettingsTab";
 import { AuthOverlay } from "./components/AuthOverlay";
+import {
+  getCurrentSession,
+  fetchStaffProfileByUserId,
+  fetchAllStaffProfiles,
+  updateStaffProfile,
+  onAuthStateChange,
+  signOutStaff,
+  changeCurrentStaffPassword,
+} from "./utils/auth";
 import { PrintPDFModal } from "./components/PrintPDFModal";
 import { PrintCardsModal } from "./components/PrintCardsModal";
 import { PendingWhatsAppOutboxModal } from "./components/PendingWhatsAppOutboxModal";
@@ -131,21 +141,63 @@ import { pushLiveAttendanceEvent, pushLiveAttendanceBatch } from "./utils/liveEv
 import { CheckCircle2, WifiOff, RefreshCw, X, MessageSquare, Send } from "lucide-react";
 
 export default function App() {
-  // Strict Session-Only Authentication Persistence (Force Re-login on App Restart)
-  const [currentUser, setCurrentUser] = useState<UserAccount | null>(() => {
-    if (typeof window !== "undefined") {
+  // Real Supabase Auth Session (NO sessionStorage password bypass, NO plaintext passwords)
+  const [currentUser, setCurrentUser] = useState<UserAccount | null>(null);
+  const [authReady, setAuthReady] = useState<boolean>(false);
+
+  useEffect(() => {
+    try {
+      // Remove any legacy fake auth keys
+      localStorage.removeItem("center_current_user");
+      sessionStorage.removeItem("center_current_user");
+    } catch {}
+
+    let active = true;
+    const syncSessionUser = async (session: { user?: { id?: string } } | null) => {
+      if (!active) return;
+      if (!session?.user?.id) {
+        setCurrentUser(null);
+        setAuthReady(true);
+        return;
+      }
       try {
-        // Clean any legacy persistent keys from localStorage
-        localStorage.removeItem("center_current_user");
-        const saved = sessionStorage.getItem("center_current_user");
-        if (saved) {
-          const u = JSON.parse(saved);
-          if (u && u.username) return u;
+        const profile = await fetchStaffProfileByUserId(session.user.id);
+        if (!active) return;
+        if (!profile || profile.isActive === false) {
+          await signOutStaff().catch(() => {});
+          setCurrentUser(null);
+        } else {
+          setCurrentUser(profile);
+          if (profile.role === "admin") {
+            fetchAllStaffProfiles()
+              .then((list) => {
+                if (active) setUsersList(list);
+              })
+              .catch((err) => {
+                console.error("[Auth] Failed to load staff profiles:", err);
+              });
+          }
         }
-      } catch {}
-    }
-    return null;
-  });
+      } catch (err) {
+        console.error("[Auth] Session profile verification error:", err);
+        if (active) setCurrentUser(null);
+      } finally {
+        if (active) setAuthReady(true);
+      }
+    };
+
+    getCurrentSession().then(syncSessionUser).catch(() => {
+      if (active) setAuthReady(true);
+    });
+    const unsubscribe = onAuthStateChange((_event, session) => {
+      syncSessionUser(session);
+    });
+
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, []);
   const [activeTab, setActiveTab] = useState<TabType>("attendance-scan");
   const [syncStatus, setSyncStatus] = useState<SyncStatus>({
     isOnline: true,
@@ -222,7 +274,7 @@ export default function App() {
   const [scanLogTimes, setScanLogTimes] = useState<Record<string, string>>(() => loadInitialData().scanLogTimes || {});
   const [payments, setPayments] = useState<Record<string, Record<string, PaymentRecord>>>(() => loadInitialData().payments || {});
   const [groupPrices, setGroupPrices] = useState<Record<GradeName, number>>(() => loadInitialData().groupPrices || ({} as Record<GradeName, number>));
-  const [usersList, setUsersList] = useState<UserAccount[]>(() => loadInitialData().usersList || []);
+  const [usersList, setUsersList] = useState<UserAccount[]>([]);
   const [platformMessages, setPlatformMessages] = useState<PlatformMessage[]>(() => loadInitialData().platformMessages || []);
   const [pendingWhatsAppMessages, setPendingWhatsAppMessages] = useState<PendingWhatsAppMessage[]>(() => loadInitialData().pendingWhatsAppMessages || []);
   const [gradeWhatsAppLinks, setGradeWhatsAppLinks] = useState<Record<string, string>>(() => loadInitialData().gradeWhatsAppLinks || {});
@@ -250,7 +302,6 @@ export default function App() {
       setScanLogTimes(data.scanLogTimes || {});
       setPayments(data.payments || {});
       setGroupPrices(data.groupPrices || ({} as Record<GradeName, number>));
-      setUsersList(data.usersList || []);
       setPlatformMessages(data.platformMessages || []);
       setPendingWhatsAppMessages(data.pendingWhatsAppMessages || []);
       setGradeWhatsAppLinks(data.gradeWhatsAppLinks || {});
@@ -304,20 +355,13 @@ export default function App() {
         if (res.groupPrices && Object.keys(res.groupPrices).length > 0) {
           setGroupPrices(res.groupPrices as any);
         }
-
-        if (res.usersList && res.usersList.length > 0) {
-          setUsersList(res.usersList);
-        }
       }
     }).catch(() => {});
 
-    // Fetch authoritative system configs (groupPrices, usersList) from Supabase
+    // Fetch authoritative system configs (groupPrices) from Supabase
     cloudFetchSystemConfigs().then((configs) => {
       if (configs.groupPrices && Object.keys(configs.groupPrices).length > 0) {
         setGroupPrices(configs.groupPrices);
-      }
-      if (configs.usersList && configs.usersList.length > 0) {
-        setUsersList(configs.usersList);
       }
     }).catch(() => {});
 
@@ -454,7 +498,6 @@ export default function App() {
           }
           if (cloudData.payments) setPayments(cloudData.payments);
           if (cloudData.groupPrices) setGroupPrices(cloudData.groupPrices);
-          if (cloudData.usersList) setUsersList(cloudData.usersList);
           if (cloudData.platformMessages) setPlatformMessages(cloudData.platformMessages);
           if (cloudData.pendingWhatsAppMessages) setPendingWhatsAppMessages(cloudData.pendingWhatsAppMessages);
           if (cloudData.gradeWhatsAppLinks) setGradeWhatsAppLinks(cloudData.gradeWhatsAppLinks);
@@ -547,7 +590,6 @@ export default function App() {
         }
         if (d.payments) setPayments(d.payments);
         if (d.groupPrices) setGroupPrices(d.groupPrices);
-        if (d.usersList) setUsersList(d.usersList);
         if (d.platformMessages) setPlatformMessages(d.platformMessages);
         if (d.pendingWhatsAppMessages) setPendingWhatsAppMessages(d.pendingWhatsAppMessages);
         if (d.gradeWhatsAppLinks) setGradeWhatsAppLinks(d.gradeWhatsAppLinks);
@@ -820,15 +862,23 @@ export default function App() {
       setScanLogTimes((prev) => ({ ...prev, [b]: timeIso }));
 
       setStudents((prev) => {
-        const next = prev.map((s) => {
-          if (s.barcode === b) {
-            return {
-              ...s,
-              totalAttendanceDays: (s.totalAttendanceDays || 0) + 1,
-            };
-          }
-          return s;
-        });
+        const nextHistory = {
+          ...(attendanceHistoryRef.current || {}),
+          [dateKey]: {
+            ...((attendanceHistoryRef.current || {})[dateKey] || {}),
+            [b]: status,
+          },
+        };
+        const totals = computeStudentAttendanceTotals(b, nextHistory);
+        const next = prev.map((s) =>
+          s.barcode === b
+            ? {
+                ...s,
+                totalAttendanceDays: totals.totalAttended,
+                totalAbsentDays: totals.absent,
+              }
+            : s
+        );
         appStudentsRef.current = next;
         return next;
       });
@@ -1050,20 +1100,19 @@ export default function App() {
 
       let updatedStudents = appStudentsRef.current;
       
-      // Increment attendance days if student was not already marked present today
-      if (!priorStatus || priorStatus === "غائب") {
-        updatedStudents = appStudentsRef.current.map((s) => {
-          if (String(s.barcode).trim() === cleanBarcode) {
-            return {
+      // Derive totals strictly from attendanceHistoryRef.current (never increment counters)
+      const scannedTotals = computeStudentAttendanceTotals(cleanBarcode, attendanceHistoryRef.current);
+      updatedStudents = appStudentsRef.current.map((s) =>
+        String(s.barcode).trim() === cleanBarcode
+          ? {
               ...s,
-              totalAttendanceDays: (s.totalAttendanceDays || 0) + 1,
-            };
-          }
-          return s;
-        });
-        appStudentsRef.current = updatedStudents;
-        setStudents(updatedStudents);
-      }
+              totalAttendanceDays: scannedTotals.totalAttended,
+              totalAbsentDays: scannedTotals.absent,
+            }
+          : s
+      );
+      appStudentsRef.current = updatedStudents;
+      setStudents(updatedStudents);
 
       // Functional React state updates
       setAttendanceToday((prev) => ({ ...prev, [cleanBarcode]: status }));
@@ -1253,14 +1302,13 @@ export default function App() {
 
     const updatedStudents = (appStudentsRef.current || students).map((s) => {
       const b = String(s.barcode).trim();
-      if (absentBarcodes.has(b) && (updatedToday[b] === "غائب" || updatedToday[b] === "غياب")) {
-        const wasAbsent = attendanceToday[b] === "غائب" || attendanceToday[b] === "غياب";
-        if (!wasAbsent) {
-          return {
-            ...s,
-            totalAbsentDays: (s.totalAbsentDays || 0) + 1,
-          };
-        }
+      if (absentBarcodes.has(b)) {
+        const totals = computeStudentAttendanceTotals(b, updatedHistory);
+        return {
+          ...s,
+          totalAttendanceDays: totals.totalAttended,
+          totalAbsentDays: totals.absent,
+        };
       }
       return s;
     });
@@ -1354,19 +1402,17 @@ export default function App() {
       updatedHistory[todayKey] = dayData;
     }
 
-    // 3. Rollback totalAttendanceDays if student was recorded as present/late
-    let updatedStudents = appStudentsRef.current || students;
-    if (priorStatus && priorStatus !== "غائب") {
-      updatedStudents = updatedStudents.map((s) => {
-        if (String(s.barcode).trim() === cleanBarcode) {
-          return {
+    // 3. Recompute attendance totals directly from updatedHistory (never decrement counters)
+    const removedTotals = computeStudentAttendanceTotals(cleanBarcode, updatedHistory);
+    const updatedStudents = (appStudentsRef.current || students).map((s) =>
+      String(s.barcode).trim() === cleanBarcode
+        ? {
             ...s,
-            totalAttendanceDays: Math.max(0, (s.totalAttendanceDays || 0) - 1),
-          };
-        }
-        return s;
-      });
-    }
+            totalAttendanceDays: removedTotals.totalAttended,
+            totalAbsentDays: removedTotals.absent,
+          }
+        : s
+    );
 
     // 4. Update authoritative refs immediately
     scanLogOrderRef.current = updatedOrder;
@@ -1648,19 +1694,17 @@ export default function App() {
         const updatedHistory = { ...attendanceHistory, [dateKey]: dateMap };
         setAttendanceHistory(updatedHistory);
 
-        let updatedStudents = students;
-        if (prevStatus === "حضور" || prevStatus === "تأخير") {
-          updatedStudents = students.map((s) => {
-            if (s.barcode === cleanB) {
-              return {
+        const histTotals = computeStudentAttendanceTotals(cleanB, updatedHistory);
+        const updatedStudents = students.map((s) =>
+          s.barcode === cleanB
+            ? {
                 ...s,
-                totalAttendanceDays: Math.max(0, (s.totalAttendanceDays || 0) - 1),
-              };
-            }
-            return s;
-          });
-          setStudents(updatedStudents);
-        }
+                totalAttendanceDays: histTotals.totalAttended,
+                totalAbsentDays: histTotals.absent,
+              }
+            : s
+        );
+        setStudents(updatedStudents);
 
         saveAttendanceDeletedKey(cleanB, dateKey);
         saveAttendanceHistoryData(updatedHistory, updatedStudents);
@@ -1703,33 +1747,16 @@ export default function App() {
         setAttendanceToday(updatedToday);
       }
 
-      const updatedStudents = students.map((s) => {
-        if (s.barcode === barcode) {
-          let attCount = s.totalAttendanceDays || 0;
-          let absCount = s.totalAbsentDays || 0;
-
-          // Undo previous status count
-          if (prevStatus === "حضور" || prevStatus === "تأخير") {
-            attCount = Math.max(0, attCount - 1);
-          } else if (prevStatus === "غائب" || prevStatus === "غياب") {
-            absCount = Math.max(0, absCount - 1);
-          }
-
-          // Apply new status count
-          if (newStatus === "حضور" || newStatus === "تأخير") {
-            attCount += 1;
-          } else if (newStatus === "غائب" || newStatus === "غياب") {
-            absCount += 1;
-          }
-
-          return {
-            ...s,
-            totalAttendanceDays: attCount,
-            totalAbsentDays: absCount,
-          };
-        }
-        return s;
-      });
+      const changedTotals = computeStudentAttendanceTotals(barcode, updatedHistory);
+      const updatedStudents = students.map((s) =>
+        s.barcode === barcode
+          ? {
+              ...s,
+              totalAttendanceDays: changedTotals.totalAttended,
+              totalAbsentDays: changedTotals.absent,
+            }
+          : s
+      );
 
       setStudents(updatedStudents);
 
@@ -2142,43 +2169,45 @@ export default function App() {
     }
   }, [students, currentUser]);
 
-  // Handler: Manage Users
-  const handleAddUser = async (newUser: UserAccount) => {
-    const updated = [...usersList, newUser];
-    setUsersList(updated);
-    saveUsersData(updated);
-    await cloudUpdateUsers(updated);
+  // Handler: Manage Staff Profiles (Supabase Auth + public.staff_profiles)
+  const handleAddUser = async (_newUser: UserAccount) => {
+    throw new Error(
+      "لإضافة موظف جديد، أنشئ حسابه من Supabase Dashboard (Authentication → Users) ثم أضفه في جدول staff_profiles."
+    );
   };
 
   const handleUpdateUser = async (originalUsername: string, updatedUser: UserAccount) => {
-    const updated = usersList.map((u) =>
-      u.username === originalUsername ? updatedUser : u
-    );
-    setUsersList(updated);
-    saveUsersData(updated);
-    if (currentUser?.username === originalUsername) {
-      setCurrentUser(updatedUser);
+    if (!updatedUser.id) {
+      throw new Error("لا يمكن تعديل حساب بدون معرّف Supabase Auth (user_id).");
     }
-    await cloudUpdateUsers(updated);
+    const normalizedRole = updatedUser.role === "admin" ? "admin" : "assistant";
+    const saved = await updateStaffProfile(updatedUser.id, {
+      username: updatedUser.username,
+      displayName: updatedUser.displayName,
+      role: normalizedRole,
+      permissions: updatedUser.permissions,
+      isActive: updatedUser.isActive,
+    });
+    setUsersList((prev) =>
+      prev.map((u) => (u.id === saved.id || u.username === originalUsername ? saved : u))
+    );
+    if (currentUser?.id === saved.id || currentUser?.username === originalUsername) {
+      setCurrentUser(saved);
+    }
   };
 
   const handleDeleteUser = async (username: string) => {
-    const updated = usersList.filter((u) => u.username !== username);
-    setUsersList(updated);
-    saveUsersData(updated);
-    await cloudUpdateUsers(updated);
+    const target = usersList.find((u) => u.username === username);
+    if (!target?.id) {
+      throw new Error("لا يمكن تعطيل حساب بدون معرّف Supabase Auth (user_id).");
+    }
+    await handleUpdateUser(username, { ...target, isActive: false });
   };
 
-  // Handler: Change Password
-  const handleChangePassword = async (newPass: string) => {
-    if (!currentUser) return;
-    const updated = usersList.map((u) =>
-      u.username === currentUser.username ? { ...u, pass: newPass } : u
-    );
-    setUsersList(updated);
-    saveUsersData(updated);
-    setCurrentUser({ ...currentUser, pass: newPass });
-    await cloudUpdateUsers(updated);
+  // Handler: Change Password via Supabase Auth (re-authenticates current password first)
+  const handleChangePassword = async (currentPass: string, newPass: string) => {
+    if (!currentUser) throw new Error("يرجى تسجيل الدخول أولاً.");
+    await changeCurrentStaffPassword(currentPass, newPass);
   };
 
   // Handler: Update Group Default Price
@@ -2242,16 +2271,21 @@ export default function App() {
           : "bg-[#070b14] text-slate-100"
       } font-['Readex_Pro','Cairo',sans-serif] selection:bg-amber-500 selection:text-black`}
     >
-      {/* 1. Auth Overlay (Login) */}
-      {!currentUser && (
+      {/* 1. Auth Overlay (Supabase Auth Login) */}
+      {!authReady && (
+        <div className="fixed inset-0 z-50 bg-[#060a14] flex items-center justify-center text-amber-300 font-bold text-sm">
+          جاري التحقق من الجلسة...
+        </div>
+      )}
+      {authReady && !currentUser && (
         <AuthOverlay
-          usersList={usersList}
           onLoginSuccess={(user) => {
             setCurrentUser(user);
-            try {
-              sessionStorage.setItem("center_current_user", JSON.stringify(user));
-              localStorage.removeItem("center_current_user");
-            } catch {}
+            if (user.role === "admin") {
+              fetchAllStaffProfiles()
+                .then((list) => setUsersList(list))
+                .catch((err) => console.error("[Auth] Failed to fetch staff list:", err));
+            }
           }}
         />
       )}
@@ -2278,11 +2312,9 @@ export default function App() {
             voiceEnabled={voiceEnabled}
             onToggleVoice={() => setVoiceEnabled(!voiceEnabled)}
             onLogout={() => {
+              signOutStaff().catch((err) => console.error("[Auth] Sign out error:", err));
               setCurrentUser(null);
-              try {
-                sessionStorage.removeItem("center_current_user");
-                localStorage.removeItem("center_current_user");
-              } catch {}
+              setUsersList([]);
             }}
             activeSessionSlotId={activeSessionSlotId}
             onChangeSessionSlot={(slotId) => setActiveSessionSlotId(slotId)}

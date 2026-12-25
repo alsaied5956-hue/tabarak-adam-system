@@ -110,10 +110,13 @@ export type PermissionKey =
   | "excel_integration";
 
 export interface UserAccount {
+  id?: string; // Supabase Auth user_id (UUID)
   username: string;
-  pass: string;
-  role: "admin" | "secretary";
+  email?: string;
+  displayName?: string;
+  role: "admin" | "assistant" | "secretary";
   permissions: PermissionKey[];
+  isActive?: boolean;
 }
 
 export interface SessionSlot {

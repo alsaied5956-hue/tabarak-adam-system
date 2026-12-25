@@ -7,3 +7,6 @@ coverage/
 firestore_backup_raw.json
 .env*
 !.env.example
+exports/
+data/
+

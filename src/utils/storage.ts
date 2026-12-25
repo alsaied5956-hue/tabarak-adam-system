@@ -10,7 +10,7 @@ import {
   PlatformMessage,
   PlatformMessageType,
 } from "../types";
-import { DEFAULT_GRADE_PRICES, getTodayKey, formatTimeArabic } from "./helpers";
+import { DEFAULT_GRADE_PRICES, getTodayKey, formatTimeArabic, computeStudentAttendanceTotals } from "./helpers";
 import {
   db,
   ensureFirebaseAuth,
@@ -36,9 +36,9 @@ import {
   getBatchQueueStatus,
   subscribeToBatchStatus,
 } from "./smartSyncBatcher";
+import { getUnifiedDeviceId } from "./deviceIdentity";
 import { broadcastFullState, subscribeToFullState } from "./supabaseClient";
 import { bulkUploadToSupabase, parseBackupFileText } from "../services/supabaseBulkMigrationService";
-import centerBackup from "../data/centerBackup.json";
 
 export {
   getBatchQueueStatus,
@@ -52,19 +52,7 @@ const LAST_SYNC_TIME_KEY = "center_last_sync_time";
 const BROADCAST_CHANNEL_NAME = "aiman_system_sync_bus";
 export const ATTENDANCE_SYSTEM_WIPE_EPOCH = 0;
 
-export const CLIENT_ID =
-  typeof window !== "undefined"
-    ? ((window as any).__AIMAN_CLIENT_ID ||
-      ((window as any).__AIMAN_CLIENT_ID =
-        localStorage.getItem("app_persistent_device_id") ||
-        (() => {
-          const newId = "dev_" + Math.random().toString(36).substring(2, 9) + "_" + Date.now().toString(36);
-          try {
-            localStorage.setItem("app_persistent_device_id", newId);
-          } catch {}
-          return newId;
-        })()))
-    : "server_instance";
+export const CLIENT_ID = getUnifiedDeviceId();
 
 export interface SystemData {
   students: Student[];
@@ -123,43 +111,8 @@ export const ALL_PERMISSIONS: PermissionKey[] = [
   "excel_integration",
 ];
 
-export const DEFAULT_USERS: UserAccount[] = [
-  {
-    username: "alsaied",
-    pass: "159357",
-    role: "admin",
-    permissions: [...ALL_PERMISSIONS],
-  },
-  {
-    username: "eman",
-    pass: "2468",
-    role: "admin",
-    permissions: [...ALL_PERMISSIONS],
-  },
-  {
-    username: "mahmoud",
-    pass: "1234",
-    role: "admin",
-    permissions: [...ALL_PERMISSIONS],
-  },
-  {
-    username: "admin",
-    pass: "2468",
-    role: "admin",
-    permissions: [...ALL_PERMISSIONS],
-  },
-];
-
-const hydratedSeedBackup = hydrateSystemPayload<any>(centerBackup);
-const seedBackupStudents = Array.isArray(hydratedSeedBackup?.students) ? (hydratedSeedBackup.students as Student[]) : [];
-const seedBackupHistory = (hydratedSeedBackup?.attendanceHistory as Record<string, Record<string, string>>) || {};
-const seedBackupToday = (hydratedSeedBackup?.attendanceToday as Record<string, string>) || {};
-const seedBackupPrices = (hydratedSeedBackup?.groupPrices as Record<string, number>) || {};
-const seedBackupUsers = Array.isArray(hydratedSeedBackup?.usersList) && hydratedSeedBackup.usersList.length > 0
-  ? (hydratedSeedBackup.usersList as UserAccount[])
-  : DEFAULT_USERS;
-const seedBackupPayments = normalizeAndMigratePayments(hydratedSeedBackup?.payments);
-
+// Note: Plaintext DEFAULT_USERS and bundled centerBackup.json were removed in Phase 1.
+// All staff accounts are authenticated via Supabase Auth and loaded from public.staff_profiles.
 export const INITIAL_SYSTEM_DATA: SystemData = {
   students: [],
   attendanceHistory: {},
@@ -167,12 +120,12 @@ export const INITIAL_SYSTEM_DATA: SystemData = {
   scanLogTimes: {},
   payments: {},
   scanLogOrder: [],
-  usersList: seedBackupUsers,
-  groupPrices: { ...DEFAULT_GRADE_PRICES, ...seedBackupPrices },
+  usersList: [],
+  groupPrices: { ...DEFAULT_GRADE_PRICES },
   activeSessionSlotId: "auto",
-  platformMessages: Array.isArray(centerBackup?.platformMessages) ? (centerBackup.platformMessages as any) : [],
-  pendingWhatsAppMessages: Array.isArray(centerBackup?.pendingWhatsAppMessages) ? (centerBackup.pendingWhatsAppMessages as any) : [],
-  gradeWhatsAppLinks: (centerBackup?.gradeWhatsAppLinks as Record<string, string>) || {},
+  platformMessages: [],
+  pendingWhatsAppMessages: [],
+  gradeWhatsAppLinks: {},
   deletedBarcodes: [],
   deletedPaymentKeys: [],
   deletedAttendanceKeys: [],
@@ -510,8 +463,6 @@ export function loadLocalData(): SystemData {
 
     const rawPlatformMessages: PlatformMessage[] = Array.isArray(parsed.platformMessages) && parsed.platformMessages.length > 0
       ? parsed.platformMessages
-      : Array.isArray(centerBackup?.platformMessages) && (centerBackup.platformMessages as any[]).length > 0
-      ? (centerBackup.platformMessages as any)
       : Array.isArray(parsed.pendingWhatsAppMessages)
       ? (parsed.pendingWhatsAppMessages as any[]).map((m) => ({
           ...m,
@@ -519,22 +470,14 @@ export function loadLocalData(): SystemData {
         }))
       : [];
 
-    const backupPrices = seedBackupPrices;
-
     const hasLocalStudents = Array.isArray(parsed.students);
     const finalStudents = hasLocalStudents
       ? (parsed.students as Student[]).filter((s) => !deletedBarcodesSet.has(String(s.barcode).trim()))
       : [];
 
     // Filter attendance history and today to eliminate any deleted attendance records
-    // Deep-merge authentic backup history so all authentic dates from Day 1 are ALWAYS restored and never lost
-    const backupHistory = (centerBackup?.attendanceHistory || {}) as Record<string, Record<string, string>>;
+    // (Bundled centerBackup.json removed in Phase 1; authoritative data comes from Supabase.)
     const rawHistory: Record<string, Record<string, string>> = {};
-    for (const [dKey, dayMap] of Object.entries(backupHistory)) {
-      if (dayMap && typeof dayMap === "object") {
-        rawHistory[dKey] = { ...(dayMap as Record<string, string>) };
-      }
-    }
     if (parsed.attendanceHistory && typeof parsed.attendanceHistory === "object") {
       for (const [dKey, dayMap] of Object.entries(parsed.attendanceHistory)) {
         if (dayMap && typeof dayMap === "object") {
@@ -580,16 +523,18 @@ export function loadLocalData(): SystemData {
       }
     }
 
-    // Merge users so that admin, alsaied, eman, mahmoud always exist
-    const userMap = new Map<string, UserAccount>();
-    DEFAULT_USERS.forEach((u) => userMap.set(u.username, u));
-    if (Array.isArray(centerBackup?.usersList)) {
-      (centerBackup.usersList as UserAccount[]).forEach((u) => userMap.set(u.username, u));
-    }
-    if (Array.isArray(parsed.usersList)) {
-      (parsed.usersList as UserAccount[]).forEach((u) => userMap.set(u.username, u));
-    }
-    const finalUsersList = Array.from(userMap.values());
+    // Staff accounts are loaded strictly from Supabase Auth + public.staff_profiles (never defaults/passwords)
+    const finalUsersList: UserAccount[] = Array.isArray(parsed.usersList)
+      ? (parsed.usersList as UserAccount[]).map(({ username, email, displayName, role, permissions, isActive, id }) => ({
+          id,
+          username,
+          email,
+          displayName,
+          role,
+          permissions,
+          isActive,
+        }))
+      : [];
 
     // -------------------------------------------------------------
     // Preserve full authentic attendance history & reset points to 0
@@ -612,11 +557,11 @@ export function loadLocalData(): SystemData {
       payments: mergedPayments,
       scanLogOrder: effectiveScanOrder,
       usersList: finalUsersList,
-      groupPrices: { ...DEFAULT_GRADE_PRICES, ...backupPrices, ...(parsed.groupPrices || {}) },
+      groupPrices: { ...DEFAULT_GRADE_PRICES, ...(parsed.groupPrices || {}) },
       activeSessionSlotId: parsed.activeSessionSlotId || "auto",
       platformMessages: rawPlatformMessages,
       pendingWhatsAppMessages: Array.isArray(parsed.pendingWhatsAppMessages) ? parsed.pendingWhatsAppMessages : [],
-      gradeWhatsAppLinks: parsed.gradeWhatsAppLinks || (centerBackup?.gradeWhatsAppLinks as Record<string, string>) || {},
+      gradeWhatsAppLinks: parsed.gradeWhatsAppLinks || {},
       deletedBarcodes: deletedBarcodesList,
       deletedPaymentKeys: deletedPaymentKeysList,
       deletedAttendanceKeys: deletedAttendanceKeysList,
@@ -1857,10 +1802,8 @@ export function mergeCloudDataWithLocal(local: SystemData, cloud: Partial<System
     }
   }
 
-  // 5. Merge Users & Config
-  const mergedUsers = (Array.isArray(cloud.usersList) && cloud.usersList.length > 0)
-    ? cloud.usersList
-    : local.usersList;
+  // 5. Merge Users & Config (Phase 1: staff accounts come strictly from Supabase staff_profiles)
+  const mergedUsers: UserAccount[] = [];
 
   const mergedGroupPrices = {
     ...DEFAULT_GRADE_PRICES,
@@ -2807,13 +2750,12 @@ if (typeof window !== "undefined") {
 
               const updatedStudents = (current.students || []).map((s) => {
                 if (String(s.barcode).trim() === bc) {
-                  const currentStatus = current.attendanceToday?.[bc];
-                  if (!currentStatus || currentStatus === "غائب") {
-                    return {
-                      ...s,
-                      totalAttendanceDays: (s.totalAttendanceDays || 0) + 1,
-                    };
-                  }
+                  const totals = computeStudentAttendanceTotals(bc, updatedHistory);
+                  return {
+                    ...s,
+                    totalAttendanceDays: totals.totalAttended,
+                    totalAbsentDays: totals.absent,
+                  };
                 }
                 return s;
               });
@@ -3306,9 +3248,23 @@ export function saveGroupPricesData(groupPrices: Record<GradeName, number>): voi
 }
 
 export function saveUsersData(usersList: UserAccount[]): void {
+  // Phase 1 Security: staff accounts are authoritative in Supabase staff_profiles; never sync plaintext user lists to legacy cloud blobs.
+  const sanitized: UserAccount[] = usersList.map(({ id, username, email, displayName, role, permissions, isActive }) => ({
+    id,
+    username,
+    email,
+    displayName,
+    role,
+    permissions,
+    isActive,
+  }));
   const current = loadLocalData();
-  const updated: SystemData = { ...current, usersList, updatedAt: Date.now() };
-  syncDataToCloud(updated, true);
+  const updated: SystemData = { ...current, usersList: sanitized, updatedAt: Date.now() };
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(updated));
+  } catch {
+    // Ignore quota errors
+  }
 }
 
 // -------------------------------------------------------------

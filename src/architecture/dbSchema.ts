@@ -427,7 +427,7 @@ export async function checkStoragePersistence(): Promise<StoragePersistenceStatu
 
 export const ARCHITECTURE_DB_CONFIG = {
   name: "AimanUnifiedOfflineDB_v3",
-  version: 3,
+  version: 4,
   stores: {
     WAL: "write_ahead_log",
     TOMBSTONES: "tombstones",
@@ -437,5 +437,7 @@ export const ARCHITECTURE_DB_CONFIG = {
     IDEMPOTENCY_KEYS: "idempotency_keys_cache",
     EMERGENCY_BACKUPS: "emergency_backups",
     CLIENT_STATE: "client_state",
+    PENDING_OPERATIONS: "pending_operations",
+    SYSTEM_SNAPSHOT: "system_snapshot",
   },
 } as const;

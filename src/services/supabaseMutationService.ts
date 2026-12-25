@@ -194,23 +194,52 @@ export async function cloudDeleteStudent(
     studentId = data?.id;
   }
 
-  if (studentId) {
-    // Delete dependent tables first to guarantee relational integrity
-    await supabase.from("attendance_logs").delete().eq("student_id", studentId);
-    await supabase.from("payments").delete().eq("student_id", studentId);
-    await supabase.from("homework").delete().eq("student_id", studentId);
-    await supabase.from("chat_messages").delete().eq("student_id", studentId);
+  const nowIso = new Date().toISOString();
+  const deviceId = getPersistentDeviceId();
 
-    const { error } = await supabase.from("students").delete().eq("id", studentId);
+  if (studentId) {
+    // Phase 2: Soft delete across mutable tables (never hard-delete real data; payments stay append-only).
+    await supabase
+      .from("attendance_logs")
+      .update({ deleted_at: nowIso, deleted_by: "staff", device_id: deviceId })
+      .eq("student_id", studentId)
+      .is("deleted_at", null);
+    await supabase
+      .from("homework")
+      .update({ deleted_at: nowIso, deleted_by: "staff", device_id: deviceId })
+      .eq("student_id", studentId)
+      .is("deleted_at", null);
+    await supabase
+      .from("exams")
+      .update({ deleted_at: nowIso, deleted_by: "staff", device_id: deviceId })
+      .eq("student_id", studentId)
+      .is("deleted_at", null);
+    await supabase
+      .from("chat_messages")
+      .update({ deleted_at: nowIso, deleted_by: "staff", device_id: deviceId })
+      .eq("student_id", studentId)
+      .is("deleted_at", null);
+
+    const { error } = await supabase
+      .from("students")
+      .update({ is_active: false, deleted_at: nowIso, deleted_by: "staff", device_id: deviceId })
+      .eq("id", studentId);
     if (error) {
-      console.error("[MutationService] Error deleting student by id:", error);
+      console.error("[MutationService] Error soft-deleting student by id:", error);
       throw new Error(`فشل حذف الطالب من السحابة: ${error.message}`);
     }
   } else {
-    await supabase.from("attendance_logs").delete().eq("barcode", b);
-    const { error } = await supabase.from("students").delete().eq("barcode", b);
+    await supabase
+      .from("attendance_logs")
+      .update({ deleted_at: nowIso, deleted_by: "staff", device_id: deviceId })
+      .eq("barcode", b)
+      .is("deleted_at", null);
+    const { error } = await supabase
+      .from("students")
+      .update({ is_active: false, deleted_at: nowIso, deleted_by: "staff", device_id: deviceId })
+      .eq("barcode", b);
     if (error) {
-      console.error("[MutationService] Error deleting student by barcode:", error);
+      console.error("[MutationService] Error soft-deleting student by barcode:", error);
       throw new Error(`فشل حذف الطالب: ${error.message}`);
     }
   }
@@ -256,14 +285,17 @@ export async function cloudBulkImportStudents(studentsList: Student[]): Promise<
 
 export async function cloudRecordAttendance(
   barcode: string,
-  status: "حضور" | "تأخير",
+  status: "حضور" | "تأخير" | "معوض" | "إذن",
   timeIso: string,
   studentName: string,
   scannedBy: string = "admin",
-  studentFallback?: Student
+  studentFallback?: Student,
+  sessionSlotId: string = "auto"
 ): Promise<{ barcode: string; status: string; timeIso: string }> {
   const b = String(barcode).trim();
   const dateKey = getTodayDateKey();
+  const cleanSession = String(sessionSlotId || "auto").trim() || "auto";
+  const deviceId = getPersistentDeviceId();
   let studentId = await ensureStudentInSupabase(b, studentFallback || { name: studentName });
 
   if (!studentId) {
@@ -282,11 +314,15 @@ export async function cloudRecordAttendance(
         barcode: b,
         student_name: studentName,
         date_key: dateKey,
+        session_slot_id: cleanSession,
         time_recorded: timeIso || new Date().toISOString(),
         status,
         scanned_by: scannedBy,
+        device_id: deviceId,
+        deleted_at: null,
+        deleted_by: null,
       },
-      { onConflict: "student_id,date_key" }
+      { onConflict: "student_id,date_key,session_slot_id" }
     );
 
   if (error) {
@@ -319,10 +355,13 @@ export async function cloudFinishGroupAttendance(
   lateBarcodes: string[],
   presentBarcodes: string[],
   finishedBy: string = "admin",
-  allStudents: Student[] = []
+  allStudents: Student[] = [],
+  sessionSlotId: string = "auto"
 ): Promise<{ dateKey: string; absentBarcodes: string[]; lateBarcodes: string[]; presentBarcodes: string[] }> {
   const studentMap = new Map<string, Student>();
   allStudents.forEach((s) => studentMap.set(String(s.barcode).trim(), s));
+  const cleanSession = String(sessionSlotId || "auto").trim() || "auto";
+  const deviceId = getPersistentDeviceId();
 
   const allBarcodes = Array.from(
     new Set([...absentBarcodes, ...lateBarcodes, ...presentBarcodes].map((b) => String(b).trim()))
@@ -341,6 +380,7 @@ export async function cloudFinishGroupAttendance(
   );
 
   const nowIso = new Date().toISOString();
+  const lateTimeDisplay = new Date(nowIso).toLocaleTimeString("ar-EG", { hour: "2-digit", minute: "2-digit" });
   const absentSet = new Set(absentBarcodes.map((b) => String(b).trim()));
   const lateSet = new Set(lateBarcodes.map((b) => String(b).trim()));
 
@@ -360,9 +400,13 @@ export async function cloudFinishGroupAttendance(
         barcode: b,
         student_name: sObj?.name || `طالب ${b}`,
         date_key: dateKey,
+        session_slot_id: cleanSession,
         time_recorded: nowIso,
         status,
         scanned_by: finishedBy,
+        device_id: deviceId,
+        deleted_at: null,
+        deleted_by: null,
       };
     })
     .filter(Boolean);
@@ -373,7 +417,7 @@ export async function cloudFinishGroupAttendance(
     if (rowsToCommit.length <= chunkSize) {
       const { error } = await supabase
         .from("attendance_logs")
-        .upsert(rowsToCommit, { onConflict: "student_id,date_key" });
+        .upsert(rowsToCommit, { onConflict: "student_id,date_key,session_slot_id" });
 
       if (error) {
         console.error("[MutationService] Error in bulk attendance insert:", error);
@@ -386,7 +430,7 @@ export async function cloudFinishGroupAttendance(
       }
       const results = await Promise.all(
         chunks.map((chunk) =>
-          supabase.from("attendance_logs").upsert(chunk, { onConflict: "student_id,date_key" })
+          supabase.from("attendance_logs").upsert(chunk, { onConflict: "student_id,date_key,session_slot_id" })
         )
       );
       const failed = results.find((r) => r.error);
@@ -398,7 +442,6 @@ export async function cloudFinishGroupAttendance(
   }
 
   // 3. Asynchronous Push & Platform Notifications:
-  // Offload to background thread via setTimeout so UI thread is completely unblocked!
   setTimeout(() => {
     (async () => {
       const notifyPromises = [];
@@ -408,7 +451,7 @@ export async function cloudFinishGroupAttendance(
       }
       for (const b of lateBarcodes) {
         const sObj = studentMap.get(b) || { barcode: b, name: `طالب ${b}` };
-        notifyPromises.push(triggerAttendanceLateNotification(sObj, "04:30 م", dateKey).catch(() => {}));
+        notifyPromises.push(triggerAttendanceLateNotification(sObj, lateTimeDisplay, dateKey).catch(() => {}));
       }
       await Promise.allSettled(notifyPromises);
     })().catch(() => {});
@@ -423,9 +466,12 @@ export async function cloudChangeAttendanceStatus(
   newStatus: string,
   studentName: string,
   scannedBy: string = "admin",
-  studentFallback?: Partial<Student>
+  studentFallback?: Partial<Student>,
+  sessionSlotId: string = "auto"
 ): Promise<{ barcode: string; dateKey: string; status: string }> {
   const b = String(barcode).trim();
+  const cleanSession = String(sessionSlotId || "auto").trim() || "auto";
+  const deviceId = getPersistentDeviceId();
   const sId = await ensureStudentInSupabase(b, {
     name: studentName,
     parentPhone: studentFallback?.parentPhone || studentFallback?.phone,
@@ -433,11 +479,21 @@ export async function cloudChangeAttendanceStatus(
   });
   if (!sId) throw new Error("تعذر تحديد معرف الطالب");
 
-  const normalizedStatus: "حضور" | "تأخير" | "غياب" =
+  // Preserve compensated ('معوض') and excused ('إذن') instead of silently turning them into 'حضور'
+  const normalizedStatus: "حضور" | "تأخير" | "غياب" | "معوض" | "إذن" =
     newStatus === "غائب" || newStatus === "غياب"
       ? "غياب"
       : newStatus === "تأخير"
       ? "تأخير"
+      : newStatus === "معوض" ||
+        newStatus === "عوض الحصة" ||
+        newStatus === "تم تعويض اليوم" ||
+        newStatus === "حضر تعويض" ||
+        newStatus === "تعويض" ||
+        newStatus === "معفى_تعويض"
+      ? "معوض"
+      : newStatus === "إذن" || newStatus === "استئذان"
+      ? "إذن"
       : "حضور";
 
   const { error } = await supabase
@@ -448,11 +504,15 @@ export async function cloudChangeAttendanceStatus(
         barcode: b,
         student_name: studentName,
         date_key: dateKey,
+        session_slot_id: cleanSession,
         time_recorded: new Date().toISOString(),
         status: normalizedStatus,
         scanned_by: scannedBy,
+        device_id: deviceId,
+        deleted_at: null,
+        deleted_by: null,
       },
-      { onConflict: "student_id,date_key" }
+      { onConflict: "student_id,date_key,session_slot_id" }
     );
 
   if (error) {
@@ -479,17 +539,31 @@ export async function cloudChangeAttendanceStatus(
 
 export async function cloudDeleteAttendance(
   barcode: string,
-  dateKey: string
+  dateKey: string,
+  deletedBy: string = "admin",
+  sessionSlotId?: string
 ): Promise<{ barcode: string; dateKey: string }> {
   const b = String(barcode).trim();
-  const { error } = await supabase
+  const deviceId = getPersistentDeviceId();
+  let query = supabase
     .from("attendance_logs")
-    .delete()
+    .update({
+      deleted_at: new Date().toISOString(),
+      deleted_by: deletedBy,
+      device_id: deviceId,
+    })
     .eq("barcode", b)
-    .eq("date_key", dateKey);
+    .eq("date_key", dateKey)
+    .is("deleted_at", null);
+
+  if (sessionSlotId) {
+    query = query.eq("session_slot_id", sessionSlotId);
+  }
+
+  const { error } = await query;
 
   if (error) {
-    console.error("[MutationService] Error deleting attendance log:", error);
+    console.error("[MutationService] Error soft-deleting attendance log:", error);
     throw new Error(`فشل حذف تسجيل الحضور من السحابة: ${error.message}`);
   }
 
@@ -507,6 +581,8 @@ export async function cloudRecordPayment(record: {
   note?: string;
   date?: string;
   recordedBy?: string;
+  isCardFee?: boolean;
+  clientOpId?: string;
   studentFallback?: Student;
 }): Promise<PaymentRecord> {
   const b = String(record.barcode).trim();
@@ -514,30 +590,41 @@ export async function cloudRecordPayment(record: {
   if (!sId) throw new Error(`تعذر العثور على الطالب (${b}) لتسجيل الدفع`);
 
   const paymentDate = record.date ? new Date(record.date).toISOString() : new Date().toISOString();
-  const payload = {
+  const amount = Number(record.amount) || 0;
+  const deviceId = getPersistentDeviceId();
+  const isCardFee = Boolean(
+    record.isCardFee ||
+      (record.note && (record.note.includes("كارت") || record.note.includes("كارنيه")))
+  );
+
+  // Phase 2: Append-only ledger — always INSERT a new row (never overwrite existing payments).
+  const payload: Record<string, unknown> = {
     student_id: sId,
     month_key: record.monthKey,
-    amount_paid: Number(record.amount) || 0,
-    required_amount: Number(record.amount) || 100,
+    amount_paid: amount,
+    required_amount: amount || 100,
     discount: 0,
     status: "paid",
+    entry_type: "payment",
+    is_card_fee: isCardFee,
     payment_date: paymentDate,
     received_by: record.recordedBy || "admin",
+    device_id: deviceId,
     notes: record.note || `اشتراك شهر ${record.monthKey}`,
   };
+  if (record.clientOpId) payload.client_op_id = record.clientOpId;
 
   const { data, error } = await supabase
     .from("payments")
-    .upsert(payload, { onConflict: "student_id,month_key" })
+    .insert(payload)
     .select("id, payment_date")
     .single();
 
   if (error) {
-    console.error("[MutationService] Error recording payment:", error);
+    console.error("[MutationService] Error recording append-only payment:", error);
     throw new Error(`فشل تسجيل الدفع في السحابة: ${error.message}`);
   }
 
-  // ⚡ HIGH-PRIORITY FCM PUSH: Trigger Payment Receipt to parent
   triggerPaymentReceiptNotification(
     record.studentFallback || { barcode: b, name: `طالب ${b}` },
     record.amount,
@@ -555,6 +642,7 @@ export async function cloudRecordPayment(record: {
     date: record.date || getTodayDateKey(),
     time: new Date(paymentDate).toLocaleTimeString("ar-EG", { hour: "2-digit", minute: "2-digit" }),
     note: record.note || `اشتراك شهر ${record.monthKey}`,
+    isCardFee,
     recordedBy: record.recordedBy || "admin",
   };
 }
@@ -567,46 +655,85 @@ export async function cloudUpdatePayment(record: {
   newNote: string;
   newDate?: string;
   recordedBy?: string;
+  previousPaymentId?: string;
+  previousAmount?: number;
   studentFallback?: Student;
 }): Promise<PaymentRecord> {
   const b = String(record.barcode).trim();
   const sId = await ensureStudentInSupabase(b, record.studentFallback);
   if (!sId) throw new Error(`تعذر العثور على الطالب (${b}) لتعديل السداد`);
 
-  // If the month changed, delete the old month record first
-  if (record.oldMonthKey !== record.newMonthKey) {
-    await supabase
+  const deviceId = getPersistentDeviceId();
+  const actor = record.recordedBy || "admin";
+
+  // Phase 2: Append-only correction — reverse the previous row, then insert the corrected row.
+  let prevRow: { id: string; amount_paid: number; is_card_fee?: boolean } | null = null;
+  if (record.previousPaymentId) {
+    const { data } = await supabase
       .from("payments")
-      .delete()
+      .select("id, amount_paid, is_card_fee")
+      .eq("id", record.previousPaymentId)
+      .maybeSingle();
+    prevRow = data;
+  } else {
+    const { data } = await supabase
+      .from("payments")
+      .select("id, amount_paid, is_card_fee")
       .eq("student_id", sId)
-      .eq("month_key", record.oldMonthKey);
+      .eq("month_key", record.oldMonthKey)
+      .eq("entry_type", "payment")
+      .order("created_at", { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    prevRow = data;
+  }
+
+  if (prevRow) {
+    const { error: revErr } = await supabase.from("payments").insert({
+      student_id: sId,
+      month_key: record.oldMonthKey,
+      amount_paid: -Math.abs(Number(prevRow.amount_paid) || Number(record.previousAmount) || 0),
+      required_amount: 0,
+      discount: 0,
+      status: "unpaid",
+      entry_type: "reversal",
+      reverses_payment_id: prevRow.id,
+      is_card_fee: Boolean(prevRow.is_card_fee),
+      payment_date: new Date().toISOString(),
+      received_by: actor,
+      device_id: deviceId,
+      notes: `عكس سند لتعديل السداد (${record.oldMonthKey} → ${record.newMonthKey})`,
+    });
+    if (revErr) {
+      throw new Error(`فشل إنشاء سطر عكس السداد السابق: ${revErr.message}`);
+    }
   }
 
   const paymentDate = record.newDate ? new Date(record.newDate).toISOString() : new Date().toISOString();
-  const payload = {
-    student_id: sId,
-    month_key: record.newMonthKey,
-    amount_paid: Number(record.newAmount) || 0,
-    required_amount: Number(record.newAmount) || 100,
-    discount: 0,
-    status: "paid",
-    payment_date: paymentDate,
-    received_by: record.recordedBy || "admin",
-    notes: record.newNote || `اشتراك شهر ${record.newMonthKey}`,
-  };
-
   const { data, error } = await supabase
     .from("payments")
-    .upsert(payload, { onConflict: "student_id,month_key" })
+    .insert({
+      student_id: sId,
+      month_key: record.newMonthKey,
+      amount_paid: Number(record.newAmount) || 0,
+      required_amount: Number(record.newAmount) || 100,
+      discount: 0,
+      status: "paid",
+      entry_type: "payment",
+      is_card_fee: Boolean(prevRow?.is_card_fee),
+      payment_date: paymentDate,
+      received_by: actor,
+      device_id: deviceId,
+      notes: record.newNote || `تعديل اشتراك شهر ${record.newMonthKey}`,
+    })
     .select("id")
     .single();
 
   if (error) {
-    console.error("[MutationService] Error updating payment:", error);
-    throw new Error(`فشل تحديث السداد في السحابة: ${error.message}`);
+    console.error("[MutationService] Error inserting corrected payment:", error);
+    throw new Error(`فشل تسجيل السداد المعدّل في السحابة: ${error.message}`);
   }
 
-  // ⚡ HIGH-PRIORITY FCM PUSH: Trigger Payment Receipt to parent
   triggerPaymentReceiptNotification(
     record.studentFallback || { barcode: b, name: `طالب ${b}` },
     record.newAmount,
@@ -624,35 +751,66 @@ export async function cloudUpdatePayment(record: {
     date: record.newDate || getTodayDateKey(),
     time: new Date(paymentDate).toLocaleTimeString("ar-EG", { hour: "2-digit", minute: "2-digit" }),
     note: record.newNote,
-    recordedBy: record.recordedBy || "admin",
+    recordedBy: actor,
   };
 }
 
 export async function cloudDeletePayment(
   monthKey: string,
   barcode: string,
-  paymentIdParam?: string
+  paymentIdParam?: string,
+  recordedBy: string = "admin"
 ): Promise<{ monthKey: string; barcode: string }> {
   const b = String(barcode).trim();
   const sId = await getStudentIdByBarcode(b);
+  const deviceId = getPersistentDeviceId();
+
+  // Phase 2: Never DELETE payments — insert a reversal entry referencing the original row.
+  let targetRow: { id: string; student_id: string; month_key: string; amount_paid: number; is_card_fee?: boolean } | null = null;
 
   if (paymentIdParam) {
-    const { error } = await supabase.from("payments").delete().eq("id", paymentIdParam);
-    if (error) {
-      console.error("[MutationService] Error deleting payment by id:", error);
-      throw new Error(`فشل حذف السداد من السحابة: ${error.message}`);
-    }
-  } else if (sId) {
-    const { error } = await supabase
+    const { data } = await supabase
       .from("payments")
-      .delete()
+      .select("id, student_id, month_key, amount_paid, is_card_fee")
+      .eq("id", paymentIdParam)
+      .maybeSingle();
+    targetRow = data;
+  } else if (sId) {
+    const { data } = await supabase
+      .from("payments")
+      .select("id, student_id, month_key, amount_paid, is_card_fee")
       .eq("student_id", sId)
-      .eq("month_key", monthKey);
+      .eq("month_key", monthKey)
+      .eq("entry_type", "payment")
+      .order("created_at", { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    targetRow = data;
+  }
 
-    if (error) {
-      console.error("[MutationService] Error deleting payment by student_id & month_key:", error);
-      throw new Error(`فشل حذف السداد من السحابة: ${error.message}`);
-    }
+  if (!targetRow) {
+    throw new Error("لم يتم العثور على سند السداد المطلوب عكسه.");
+  }
+
+  const { error } = await supabase.from("payments").insert({
+    student_id: targetRow.student_id,
+    month_key: targetRow.month_key,
+    amount_paid: -Math.abs(Number(targetRow.amount_paid) || 0),
+    required_amount: 0,
+    discount: 0,
+    status: "unpaid",
+    entry_type: "reversal",
+    reverses_payment_id: targetRow.id,
+    is_card_fee: Boolean(targetRow.is_card_fee),
+    payment_date: new Date().toISOString(),
+    received_by: recordedBy,
+    device_id: deviceId,
+    notes: `عكس/إلغاء سند شهر ${targetRow.month_key}`,
+  });
+
+  if (error) {
+    console.error("[MutationService] Error reversing payment:", error);
+    throw new Error(`فشل عكس السداد في السحابة: ${error.message}`);
   }
 
   return { monthKey, barcode: b };
@@ -683,18 +841,19 @@ export async function cloudRecordExamGrade(record: {
   const pct = Math.round((record.score / record.maxScore) * 100);
   const dateKey = record.dateKey || getTodayDateKey();
 
-  const { error } = await supabase.from("homework").insert({
+  const { error } = await supabase.from("exams").insert({
     student_id: sId,
     date_key: dateKey,
-    title: record.examTitle,
-    status: "done",
+    exam_title: record.examTitle,
     score: record.score,
     max_score: record.maxScore,
+    recorded_by: record.recordedBy || "admin",
+    device_id: getPersistentDeviceId(),
     notes: `رصد درجة امتحان: ${record.examTitle} (${record.score}/${record.maxScore}) - ${record.recordedBy || "admin"}`,
   });
 
   if (error) {
-    console.error("[MutationService] Error inserting exam grade in homework table:", error);
+    console.error("[MutationService] Error inserting exam grade in exams table:", error);
     throw new Error(`فشل حفظ درجة الامتحان في السحابة: ${error.message}`);
   }
 
@@ -813,6 +972,7 @@ export async function cloudSendChatMessage(record: {
   barcode: string;
   message: string;
   senderName?: string;
+  senderRole?: "admin" | "assistant";
   studentFallback?: Student | { barcode: string; name: string; parentPhone?: string };
 }): Promise<{ id?: string; barcode: string; message: string }> {
   const b = String(record.barcode).trim();
@@ -820,14 +980,16 @@ export async function cloudSendChatMessage(record: {
   if (!sId) throw new Error(`تعذر العثور على سجل الطالب (${b}) لإرسال الرسالة`);
 
   const sender = record.senderName || "إشراف المنظومة";
+  const senderRole = record.senderRole === "assistant" ? "assistant" : "admin";
   const { data, error } = await supabase
     .from("chat_messages")
     .insert({
       student_id: sId,
-      sender_type: "supervisor",
+      sender_role: senderRole,
       sender_name: sender,
       message: record.message.trim(),
-      status: "sent",
+      is_read: false,
+      device_id: getPersistentDeviceId(),
       created_at: new Date().toISOString(),
     })
     .select("id")
@@ -835,6 +997,7 @@ export async function cloudSendChatMessage(record: {
 
   if (error) {
     console.error("[MutationService] Error inserting chat message in Supabase:", error);
+    throw new Error(`فشل حفظ رسالة المحادثة في السحابة: ${error.message}`);
   }
 
   // ⚡ HIGH-PRIORITY FCM PUSH: Trigger Supervisor Chat to linked parent
@@ -882,29 +1045,12 @@ export async function cloudUpdateGroupPrices(
 }
 
 export async function cloudUpdateUsers(
-  usersList: UserAccount[],
-  updatedBy: string = "admin"
+  _usersList: UserAccount[],
+  _updatedBy: string = "admin"
 ): Promise<UserAccount[]> {
-  try {
-    const payload = {
-      id: "users",
-      config_value: usersList,
-      updated_by: updatedBy,
-      updated_at: new Date().toISOString(),
-    };
-
-    const { error } = await supabase
-      .from("system_configs")
-      .upsert(payload, { onConflict: "id" });
-
-    if (error) {
-      console.warn("[MutationService] Notice updating users in Supabase (persisted in server hub):", error.message);
-    }
-  } catch (err: any) {
-    console.warn("[MutationService] Notice updating users:", err?.message || err);
-  }
-
-  return usersList;
+  throw new Error(
+    "تم إيقاف تخزين حسابات وكلمات مرور الموظفين داخل system_configs. تُدار الصلاحيات عبر public.staff_profiles و Supabase Auth."
+  );
 }
 
 export async function cloudFetchSystemConfigs(): Promise<{
@@ -915,21 +1061,21 @@ export async function cloudFetchSystemConfigs(): Promise<{
     return {};
   }
   try {
-    const { data, error } = await supabase.from("system_configs").select("*");
+    const { data, error } = await supabase
+      .from("system_configs")
+      .select("id, config_value")
+      .neq("id", "users");
     if (error || !Array.isArray(data)) return {};
 
     let groupPrices: Record<GradeName, number> | undefined;
-    let usersList: UserAccount[] | undefined;
 
     data.forEach((row) => {
       if (row.id === "group_prices" && row.config_value) {
         groupPrices = row.config_value as Record<GradeName, number>;
-      } else if (row.id === "users" && Array.isArray(row.config_value)) {
-        usersList = row.config_value as UserAccount[];
       }
     });
 
-    return { groupPrices, usersList };
+    return { groupPrices };
   } catch (err) {
     console.warn("[MutationService] Could not fetch system configs:", err);
     return {};

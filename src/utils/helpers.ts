@@ -170,13 +170,87 @@ export function getExamAverage(student: Student): number {
   return Math.round(sum / student.totalExamScores.length);
 }
 
-export function getAbsenceRate(student: Student): number {
+export interface ComputedAttendanceTotals {
+  present: number;
+  late: number;
+  absent: number;
+  compensated: number;
+  excused: number;
+  totalAttended: number;
+  totalSessions: number;
+}
+
+/**
+ * Single source of truth for attendance/absence totals calculated strictly
+ * from attendanceHistory records (never incremented counters).
+ */
+export function computeStudentAttendanceTotals(
+  barcode: string | number | undefined | null,
+  attendanceHistory?: Record<string, Record<string, string>>
+): ComputedAttendanceTotals {
+  const result: ComputedAttendanceTotals = {
+    present: 0,
+    late: 0,
+    absent: 0,
+    compensated: 0,
+    excused: 0,
+    totalAttended: 0,
+    totalSessions: 0,
+  };
+  const b = String(barcode ?? "").trim();
+  if (!b || !attendanceHistory) return result;
+
+  for (const dayMap of Object.values(attendanceHistory)) {
+    if (!dayMap || typeof dayMap !== "object") continue;
+    const st = dayMap[b];
+    if (!st) continue;
+    if (st === "حضور") {
+      result.present += 1;
+      result.totalAttended += 1;
+      result.totalSessions += 1;
+    } else if (st === "تأخير") {
+      result.late += 1;
+      result.totalAttended += 1;
+      result.totalSessions += 1;
+    } else if (st === "غائب" || st === "غياب") {
+      result.absent += 1;
+      result.totalSessions += 1;
+    } else if (st === "معوض" || st === "عوض الحصة" || st === "تم تعويض اليوم" || st === "حضر تعويض" || st === "تعويض") {
+      result.compensated += 1;
+      result.totalSessions += 1;
+    } else if (st === "إذن" || st === "استئذان") {
+      result.excused += 1;
+      result.totalSessions += 1;
+    }
+  }
+  return result;
+}
+
+export function getAbsenceRate(
+  student: Student,
+  attendanceHistory?: Record<string, Record<string, string>>
+): number {
+  if (attendanceHistory) {
+    const totals = computeStudentAttendanceTotals(student.barcode, attendanceHistory);
+    const denom = totals.totalAttended + totals.absent;
+    if (denom === 0) return 0;
+    return Math.round((totals.absent / denom) * 100);
+  }
   const total = (student.totalAttendanceDays || 0) + (student.totalAbsentDays || 0);
   if (total === 0) return 0;
   return Math.round(((student.totalAbsentDays || 0) / total) * 100);
 }
 
-export function getAttendanceRate(student: Student): number {
+export function getAttendanceRate(
+  student: Student,
+  attendanceHistory?: Record<string, Record<string, string>>
+): number {
+  if (attendanceHistory) {
+    const totals = computeStudentAttendanceTotals(student.barcode, attendanceHistory);
+    const denom = totals.totalAttended + totals.absent;
+    if (denom === 0) return 100;
+    return Math.round((totals.totalAttended / denom) * 100);
+  }
   const total = (student.totalAttendanceDays || 0) + (student.totalAbsentDays || 0);
   if (total === 0) return 100;
   return Math.round(((student.totalAttendanceDays || 0) / total) * 100);
@@ -242,40 +316,49 @@ export function parseGroupTimeToMinutes(timeStr?: string): number | null {
 export function evaluateAttendanceStatus(
   now: Date,
   slotId: string = "auto",
-  groupTime?: string
+  groupTime?: string,
+  options?: { lateGraceMinutes?: number; customSlots?: SessionSlot[] }
 ): "حضور" | "تأخير" {
   const currentMinutesFromMidnight = now.getHours() * 60 + now.getMinutes();
+  const graceMinutes =
+    typeof options?.lateGraceMinutes === "number" && options.lateGraceMinutes >= 0
+      ? options.lateGraceMinutes
+      : 15;
+  const slots =
+    options?.customSlots && options.customSlots.length > 0
+      ? options.customSlots
+      : PREDEFINED_SESSION_SLOTS;
 
   // 1. Highest precedence: Student's exact group time
   if (groupTime) {
     const studentStartMinutes = parseGroupTimeToMinutes(groupTime);
     if (studentStartMinutes !== null) {
-      const graceThreshold = studentStartMinutes + 15; // 15-minute grace period
-      if (currentMinutesFromMidnight <= graceThreshold) {
-        return "حضور"; // On-time or early arrival
-      }
-      return "تأخير"; // Arrived past grace period
-    }
-  }
-
-  // 2. Specific session slot selected in scanner
-  if (slotId && slotId !== "auto") {
-    const slot = PREDEFINED_SESSION_SLOTS.find((s) => s.id === slotId);
-    if (slot) {
-      const sessionStartMinutesFromMidnight = slot.startHour * 60 + slot.startMinute;
-      const lateThresholdMinutesFromMidnight = sessionStartMinutesFromMidnight + slot.lateThresholdMinute;
-
-      if (currentMinutesFromMidnight <= lateThresholdMinutesFromMidnight) {
+      if (currentMinutesFromMidnight <= studentStartMinutes + graceMinutes) {
         return "حضور";
       }
       return "تأخير";
     }
   }
 
-  // 3. Smart Auto Mode (calculates based on center class cadence):
+  // 2. Specific session slot selected in scanner (configurable via group_schedules)
+  if (slotId && slotId !== "auto") {
+    const slot = slots.find((s) => s.id === slotId);
+    if (slot) {
+      const sessionStartMinutesFromMidnight = slot.startHour * 60 + slot.startMinute;
+      const slotGrace =
+        typeof slot.lateThresholdMinute === "number"
+          ? slot.lateThresholdMinute
+          : graceMinutes;
+      if (currentMinutesFromMidnight <= sessionStartMinutesFromMidnight + slotGrace) {
+        return "حضور";
+      }
+      return "تأخير";
+    }
+  }
+
+  // 3. Auto mode using configurable grace minutes
   const minutes = now.getMinutes();
-  // Arrival from 40 min past hour (early for next class) up to 15 min past hour (on-time for current class)
-  if (minutes <= 15 || minutes >= 40) {
+  if (minutes <= graceMinutes || minutes >= 40) {
     return "حضور";
   }
   return "تأخير";

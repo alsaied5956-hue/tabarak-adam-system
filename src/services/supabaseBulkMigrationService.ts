@@ -479,11 +479,11 @@ export async function bulkUploadToSupabase(
   }
 
   // --------------------------------------------------------------------------
-  // STEP 5: UPSERT HOMEWORK & EXAM GRADES
+  // STEP 5: INSERT EXAM GRADES INTO DEDICATED public.exams TABLE
   // --------------------------------------------------------------------------
   report("homework", 85, "جاري رفع درجات الاختبارات التراكمية وتقييمات الطلاب...");
 
-  const homeworkRows: any[] = [];
+  const examRows: any[] = [];
   uniqueStudents.forEach((s) => {
     const b = String(s.barcode).trim();
     const studentId = barcodeToIdMap.get(b);
@@ -491,14 +491,14 @@ export async function bulkUploadToSupabase(
 
     if (Array.isArray(s.examHistory) && s.examHistory.length > 0) {
       s.examHistory.forEach((ex) => {
-        homeworkRows.push({
+        examRows.push({
           student_id: studentId,
           date_key: ex.date || todayKey,
-          title: ex.examTitle || "امتحان",
-          status: "done",
+          exam_title: ex.examTitle || "امتحان",
           score: ex.score,
           max_score: ex.maxScore || 20,
           notes: ex.notes || "سجل محفوظ",
+          recorded_by: "bulk_migration",
         });
       });
     } else if (s.lastExamScore) {
@@ -506,27 +506,27 @@ export async function bulkUploadToSupabase(
       const score = match ? parseFloat(match[1]) : parseFloat(s.lastExamScore);
       const maxScore = match ? parseFloat(match[2]) : (score <= 20 ? 20 : 100);
       if (!isNaN(score)) {
-        homeworkRows.push({
+        examRows.push({
           student_id: studentId,
           date_key: todayKey,
-          title: s.lastExamTitle || "التقييم الثاني",
-          status: "done",
+          exam_title: s.lastExamTitle || "التقييم الثاني",
           score: score,
           max_score: maxScore,
           notes: "سجل محفوظ",
+          recorded_by: "bulk_migration",
         });
       }
     }
   });
 
-  if (homeworkRows.length > 0) {
-    for (let i = 0; i < homeworkRows.length; i += CHUNK_SIZE) {
-      const chunk = homeworkRows.slice(i, i + CHUNK_SIZE);
-      const { error: hwErr } = await executeWithRetry(async () => {
-        return await supabase.from("homework").insert(chunk);
+  if (examRows.length > 0) {
+    for (let i = 0; i < examRows.length; i += CHUNK_SIZE) {
+      const chunk = examRows.slice(i, i + CHUNK_SIZE);
+      const { error: exErr } = await executeWithRetry(async () => {
+        return await supabase.from("exams").insert(chunk);
       }, 3, 200);
-      if (hwErr) {
-        console.warn("[BulkMigration] Notice inserting homework chunk:", hwErr?.message || hwErr);
+      if (exErr) {
+        console.warn("[BulkMigration] Notice inserting exams chunk:", exErr?.message || exErr);
       }
     }
   }
@@ -550,19 +550,9 @@ export async function bulkUploadToSupabase(
     }, 2, 200);
   }
 
-  if (usersList && Array.isArray(usersList) && usersList.length > 0) {
-    await executeWithRetry(async () => {
-      return await supabase.from("system_configs").upsert(
-        {
-          id: "users",
-          config_value: usersList,
-          updated_at: new Date().toISOString(),
-          updated_by: "admin",
-        },
-        { onConflict: "id" }
-      );
-    }, 2, 200);
-  }
+  // Phase 1 Security: never upload legacy plaintext usersList into system_configs.
+  // Staff accounts are managed exclusively through Supabase Auth + public.staff_profiles.
+  void usersList;
 
   await executeWithRetry(async () => {
     return await supabase.from("system_configs").upsert(
@@ -604,14 +594,14 @@ export async function bulkUploadToSupabase(
     new CustomEvent("cloud-sync-completed", { detail: { count: uniqueStudents.length } })
   );
 
-  const totalUploaded = studentRows.length + attendanceRows.length + paymentRows.length + homeworkRows.length + parentRows.length;
-  const successMessage = `🎉 تم رفع وتوحيد (${studentRows.length}) طالب، و(${paymentRows.length}) اشتراك، و(${attendanceRows.length}) سجل حضور مباشرة إلى قاعدة بيانات Supabase بنجاح!`;
+  const totalUploaded = studentRows.length + attendanceRows.length + paymentRows.length + examRows.length + parentRows.length;
+  const successMessage = `🎉 تم رفع وتوحيد (${studentRows.length}) طالب، و(${paymentRows.length}) اشتراك، و(${attendanceRows.length}) سجل حضور، و(${examRows.length}) درجة امتحان مباشرة إلى قاعدة بيانات Supabase بنجاح!`;
 
   report("completed", 100, successMessage, {
     studentsProcessed: studentRows.length,
     attendanceProcessed: attendanceRows.length,
     paymentsProcessed: paymentRows.length,
-    homeworkProcessed: homeworkRows.length,
+    homeworkProcessed: examRows.length,
     parentsProcessed: parentRows.length,
   });
 
@@ -620,7 +610,7 @@ export async function bulkUploadToSupabase(
     studentsCount: studentRows.length,
     attendanceCount: attendanceRows.length,
     paymentsCount: paymentRows.length,
-    homeworkCount: homeworkRows.length,
+    homeworkCount: examRows.length,
     parentsCount: parentRows.length,
     totalRecordsUploaded: totalUploaded,
     message: successMessage,

@@ -21,10 +21,21 @@ import {
 // Directory and file for zero-quota real-time sync persistence
 const SYNC_DATA_DIR = path.join(process.cwd(), "data");
 const SYNC_STATE_FILE = path.join(SYNC_DATA_DIR, "center_live_state.json");
-const BACKUP_FALLBACK_FILE = path.join(process.cwd(), "src", "data", "centerBackup.json");
 const DEVICES_DATA_DIR = path.join(SYNC_DATA_DIR, "devices");
 const DEVICE_REGISTRY_FILE = path.join(DEVICES_DATA_DIR, "device_registry.json");
 const ENTRY_EXIT_LOGS_FILE = path.join(SYNC_DATA_DIR, "center_entry_exit_logs.json");
+
+function isSafeDeviceId(deviceId: string): boolean {
+  return /^[a-zA-Z0-9_-]{1,64}$/.test(deviceId);
+}
+
+function getSafeDeviceEventsPath(deviceId: string): string | null {
+  if (!isSafeDeviceId(deviceId)) return null;
+  const resolved = path.resolve(DEVICES_DATA_DIR, `device_${deviceId}_events.json`);
+  const baseDir = path.resolve(DEVICES_DATA_DIR) + path.sep;
+  if (!resolved.startsWith(baseDir)) return null;
+  return resolved;
+}
 
 // -------------------------------------------------------------
 // FIRESTORE SERVER QUOTA & RPC ERROR SUPPRESSION ENGINE
@@ -284,14 +295,22 @@ try {
       );
     }
     console.log("[Sync Hub] Loaded persistent center state from disk (sanitized)");
-  } else if (fs.existsSync(BACKUP_FALLBACK_FILE)) {
-    const raw = fs.readFileSync(BACKUP_FALLBACK_FILE, "utf-8");
-    cachedServerState = JSON.parse(raw);
-    // CRITICAL: Never seed fallback mock students into server memory
-    // Authoritative student list must always be pulled fresh from Supabase
-    cachedServerState.students = [];
-    fs.writeFileSync(SYNC_STATE_FILE, JSON.stringify(cachedServerState), "utf-8");
-    console.log("[Sync Hub] Initialized center state template with zero mock students");
+  } else {
+    cachedServerState = {
+      students: [],
+      attendanceHistory: {},
+      attendanceToday: {},
+      payments: {},
+      usersList: [],
+      groupPrices: {},
+      platformMessages: [],
+      pendingWhatsAppMessages: [],
+      deletedBarcodes: [],
+      deletedPaymentKeys: [],
+      deletedAttendanceKeys: [],
+      updatedAt: Date.now(),
+    };
+    console.log("[Sync Hub] Initialized empty center state in memory (no bundled student backup)");
   }
 } catch (e) {
   console.warn("[Sync Hub] State initialization note:", e);
@@ -583,88 +602,210 @@ async function startServer() {
     });
   });
 
-  // Supabase REST & Auth Proxy Endpoint (Protects sandboxed iframes from cross-origin/CORS network drops)
+  // -------------------------------------------------------------
+  // PHASE 1 SECURITY: Server-side Supabase Auth + RBAC Helpers
+  // -------------------------------------------------------------
+  const getServerSupabaseConfig = () => {
+    const url = (
+      process.env.SUPABASE_URL ||
+      process.env.VITE_SUPABASE_URL ||
+      process.env.NEXT_PUBLIC_SUPABASE_URL ||
+      ""
+    ).trim().replace(/\/+$/, "");
+    const anonKey = (
+      process.env.SUPABASE_ANON_KEY ||
+      process.env.VITE_SUPABASE_ANON_KEY ||
+      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+      ""
+    ).trim();
+    return { url, anonKey };
+  };
+
+  interface VerifiedStaff {
+    userId: string;
+    role: "admin" | "assistant";
+    username: string;
+    permissions: string[];
+  }
+
+  async function verifyStaffBearerToken(req: Request): Promise<
+    { ok: true; staff: VerifiedStaff } | { ok: false; status: number; error: string }
+  > {
+    const { url, anonKey } = getServerSupabaseConfig();
+    if (!url || !anonKey) {
+      return {
+        ok: false,
+        status: 503,
+        error: "Server authentication is not configured (set SUPABASE_URL and SUPABASE_ANON_KEY).",
+      };
+    }
+
+    const authHeader = String(req.headers.authorization || "");
+    const match = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!match || !match[1]) {
+      return { ok: false, status: 401, error: "Authentication required (missing Bearer token)." };
+    }
+    const token = match[1].trim();
+
+    try {
+      const userRes = await fetch(`${url}/auth/v1/user`, {
+        method: "GET",
+        headers: { apikey: anonKey, Authorization: `Bearer ${token}` },
+      });
+      if (!userRes.ok) {
+        return { ok: false, status: 401, error: "Invalid or expired authentication token." };
+      }
+      const userJson: any = await userRes.json();
+      const userId = String(userJson?.id || "");
+      if (!userId) {
+        return { ok: false, status: 401, error: "Invalid user identity in token." };
+      }
+
+      // Query staff_profiles USING the caller's own Bearer JWT so RLS enforces access
+      const profRes = await fetch(
+        `${url}/rest/v1/staff_profiles?select=user_id,username,role,permissions,is_active&user_id=eq.${encodeURIComponent(userId)}`,
+        {
+          method: "GET",
+          headers: { apikey: anonKey, Authorization: `Bearer ${token}` },
+        }
+      );
+      if (!profRes.ok) {
+        return { ok: false, status: 403, error: "Unable to verify staff profile permissions." };
+      }
+      const profRows: any = await profRes.json();
+      const profile = Array.isArray(profRows) ? profRows[0] : null;
+      if (!profile || profile.is_active === false || !["admin", "assistant"].includes(profile.role)) {
+        return { ok: false, status: 403, error: "Forbidden: active staff account required." };
+      }
+
+      return {
+        ok: true,
+        staff: {
+          userId,
+          role: profile.role,
+          username: String(profile.username || ""),
+          permissions: Array.isArray(profile.permissions) ? profile.permissions : [],
+        },
+      };
+    } catch (err: any) {
+      return { ok: false, status: 502, error: err?.message || "Failed to verify auth token." };
+    }
+  }
+
+  // Hardened Supabase REST & Auth Proxy (strict path allowlist + origin check + no SSRF + no service key)
   app.all(["/api/supabase-proxy", "/api/supabase-proxy/*"], async (req: Request, res: Response) => {
     try {
+      const { url: supabaseUrl, anonKey } = getServerSupabaseConfig();
+      if (!supabaseUrl || !anonKey) {
+        return res.status(503).json({ error: "Supabase proxy is not configured." });
+      }
+
       const targetPath = req.url.replace(/^\/api\/supabase-proxy/, "") || "/";
-      const supabaseUrl =
-        process.env.VITE_SUPABASE_URL ||
-        process.env.NEXT_PUBLIC_SUPABASE_URL ||
-        "https://lzdvmzumwuqycwdecaan.supabase.co";
-      const fullTargetUrl = new URL(targetPath, supabaseUrl).toString();
+      const allowedPrefixes = ["/rest/v1/", "/auth/v1/", "/realtime/v1/", "/functions/v1/"];
+      if (
+        !allowedPrefixes.some((prefix) => targetPath.startsWith(prefix)) ||
+        targetPath.includes("..") ||
+        targetPath.startsWith("//")
+      ) {
+        return res.status(400).json({ error: "Blocked disallowed proxy path." });
+      }
+
+      const allowedOrigin = new URL(supabaseUrl).origin;
+      const fullTargetUrl = new URL(targetPath, supabaseUrl);
+      if (fullTargetUrl.origin !== allowedOrigin) {
+        return res.status(400).json({ error: "Blocked cross-origin proxy target." });
+      }
+
+      const isPublicAuthPath =
+        targetPath.startsWith("/auth/v1/token") ||
+        targetPath.startsWith("/auth/v1/recover") ||
+        targetPath.startsWith("/auth/v1/logout");
+
+      if (!isPublicAuthPath) {
+        const authHeader = String(req.headers.authorization || "");
+        if (!/^Bearer\s+.+/i.test(authHeader)) {
+          return res.status(401).json({ error: "Authorization Bearer token required." });
+        }
+      }
 
       const headers: Record<string, string> = {};
       for (const [key, value] of Object.entries(req.headers)) {
         if (!value) continue;
         const lower = key.toLowerCase();
-        // Skip hop-by-hop headers
         if (lower === "host" || lower === "connection" || lower === "content-length") continue;
         headers[key] = Array.isArray(value) ? value.join(", ") : String(value);
       }
+      // Always enforce public anon key only — never inject service_role
+      headers["apikey"] = anonKey;
+      if (isPublicAuthPath && !headers["authorization"]) {
+        headers["authorization"] = `Bearer ${anonKey}`;
+      }
 
-      const anonKey =
-        process.env.VITE_SUPABASE_ANON_KEY ||
-        process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-        "sb_publishable_B2ATdO71x3VxvOL18ATZtA_bupiDf3l";
-
-      if (!headers["apikey"]) headers["apikey"] = anonKey;
-      if (!headers["authorization"]) headers["authorization"] = `Bearer ${anonKey}`;
-
-      const fetchOptions: RequestInit = {
-        method: req.method,
-        headers,
-      };
-
+      const fetchOptions: RequestInit = { method: req.method, headers };
       if (req.method !== "GET" && req.method !== "HEAD" && req.body !== undefined) {
         fetchOptions.body = typeof req.body === "string" ? req.body : JSON.stringify(req.body);
       }
 
-      const sbResponse = await fetch(fullTargetUrl, fetchOptions);
-
+      const sbResponse = await fetch(fullTargetUrl.toString(), fetchOptions);
       res.status(sbResponse.status);
-
       sbResponse.headers.forEach((val, key) => {
         const lower = key.toLowerCase();
-        if (
-          lower !== "content-encoding" &&
-          lower !== "transfer-encoding" &&
-          lower !== "content-length"
-        ) {
+        if (lower !== "content-encoding" && lower !== "transfer-encoding" && lower !== "content-length") {
           res.setHeader(key, val);
         }
       });
-
       const responseText = await sbResponse.text();
-      res.send(responseText);
+      return res.send(responseText);
     } catch (err: any) {
       console.warn("[Supabase Proxy] Warning forwarding to Supabase:", err?.message || err);
-      res.status(502).json({
+      return res.status(502).json({
         message: "Failed to fetch from Supabase via proxy",
         details: err?.message || String(err),
       });
     }
   });
 
-  // -------------------------------------------------------------
-  // SYSTEM 1: Unified Center Synchronization Hub (الموقع الموحد)
-  // -------------------------------------------------------------
-
-  // 1. Ping / Diagnostic Endpoint
+  // Public minimal liveness ping (zero student/system data exposed)
   app.get("/api/sync/ping", (_req: Request, res: Response) => {
     res.json({
       ok: true,
       status: "ok",
-      engine: "Dual Architecture Hub (Unified Center + Independent Devices)",
       serverTimestamp: Date.now(),
-      unifiedClientsConnected: Array.from(sseSubscribers.values()).filter((c) => c.scope === "unified" || c.scope === "all").length,
-      deviceClientsConnected: Array.from(sseSubscribers.values()).filter((c) => c.scope === "device").length,
-      totalSseConnections: sseSubscribers.size,
-      registeredDevicesCount: registeredDevices.size,
-      hasUnifiedState: Boolean(cachedServerState),
-      studentsCount: cachedServerState?.students?.length || 0,
-      totalEntryExitLogsCount: centerEntryExitLogs.length,
     });
   });
+
+  // -------------------------------------------------------------
+  // CENTRAL AUTH GATE: Every endpoint registered below REQUIRES
+  // a valid Supabase Auth JWT + active public.staff_profiles row.
+  // Admin-only routes additionally require role === 'admin'.
+  // -------------------------------------------------------------
+  app.use("/api", async (req: Request, res: Response, next: NextFunction) => {
+    const authResult = await verifyStaffBearerToken(req);
+    if ("error" in authResult) {
+      return res.status(authResult.status).json({ ok: false, error: authResult.error });
+    }
+    const staff = authResult.staff;
+    (req as any).staff = staff;
+
+    const reqPath = req.path || "";
+    const isAdminOnly =
+      reqPath === "/backup/download" ||
+      reqPath === "/sync/backup" ||
+      reqPath === "/sync/delete-student" ||
+      reqPath === "/sync/restore-tombstone" ||
+      reqPath === "/sync/delete-payment" ||
+      reqPath === "/docs/handover-pdf" ||
+      (req.method === "DELETE" && /^\/devices\/[^/]+\/logs$/.test(reqPath));
+
+    if (isAdminOnly && staff.role !== "admin") {
+      return res.status(403).json({ ok: false, error: "Forbidden: admin role required." });
+    }
+    return next();
+  });
+
+  // -------------------------------------------------------------
+  // SYSTEM 1: Unified Center Synchronization Hub (الموقع الموحد)
+  // -------------------------------------------------------------
 
   // 2. Real-Time Unified Server-Sent Events (SSE) Stream
   app.get(["/api/sync/events", "/api/sync/unified/events"], (req: Request, res: Response) => {
@@ -1219,20 +1360,31 @@ async function startServer() {
     res.json({ ok: true, quotaActive: true });
   });
 
-  // Direct HTTP attachment download for complete JSON backup (Guaranteed download on all devices & iframes)
+  // Direct HTTP attachment download for JSON backup (ADMIN-ONLY via central guard; passwords redacted)
   app.get(["/api/backup/download", "/api/sync/backup"], (_req: Request, res: Response) => {
     try {
-      const data =
+      const rawData =
         cachedServerState ||
         (fs.existsSync(SYNC_STATE_FILE)
           ? JSON.parse(fs.readFileSync(SYNC_STATE_FILE, "utf-8"))
-          : JSON.parse(fs.readFileSync(BACKUP_FALLBACK_FILE, "utf-8")));
+          : null);
+      if (!rawData) {
+        return res.status(404).json({ ok: false, error: "No server state snapshot available" });
+      }
+      const sanitized = { ...rawData };
+      if (Array.isArray(sanitized.usersList)) {
+        sanitized.usersList = sanitized.usersList.map((u: any) => {
+          if (!u || typeof u !== "object") return u;
+          const { pass, password, ...rest } = u;
+          return rest;
+        });
+      }
       const dateStr = new Date().toISOString().slice(0, 10);
       res.setHeader("Content-Disposition", `attachment; filename="center_backup_${dateStr}.json"`);
       res.setHeader("Content-Type", "application/json; charset=utf-8");
-      res.send(JSON.stringify(data, null, 2));
+      return res.send(JSON.stringify(sanitized, null, 2));
     } catch (e: any) {
-      res.status(500).json({ ok: false, error: e?.message || "Failed to generate backup file" });
+      return res.status(500).json({ ok: false, error: e?.message || "Failed to generate backup file" });
     }
   });
 

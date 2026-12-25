@@ -12,6 +12,7 @@
  *  8. Strict Tombstone validation preventing Zombie Data Resurrection
  */
 
+import { openIndexedDB } from "../utils/indexedDB";
 import {
   HybridLogicalClock,
   compareHLC,
@@ -379,57 +380,8 @@ export async function executePullFirstReconciliation(
 // 5. DURABLE INDEXEDDB WRITE-AHEAD LOG (WAL) & TOMBSTONES
 // --------------------------------------------------------------------------
 
-let idbPromise: Promise<IDBDatabase | null> | null = null;
-
 async function getDB(): Promise<IDBDatabase | null> {
-  if (typeof window === "undefined" || !("indexedDB" in window)) return null;
-  if (idbPromise) return idbPromise;
-
-  idbPromise = new Promise((resolve) => {
-    try {
-      const req = indexedDB.open(ARCHITECTURE_DB_CONFIG.name, ARCHITECTURE_DB_CONFIG.version);
-
-      req.onupgradeneeded = (e: IDBVersionChangeEvent) => {
-        const db = (e.target as IDBOpenDBRequest).result;
-        const stores = ARCHITECTURE_DB_CONFIG.stores;
-
-        if (!db.objectStoreNames.contains(stores.WAL)) {
-          const s = db.createObjectStore(stores.WAL, { keyPath: "walId" });
-          s.createIndex("status", "status", { unique: false });
-          s.createIndex("idempotencyKey", "idempotencyKey", { unique: false });
-        }
-        if (!db.objectStoreNames.contains(stores.TOMBSTONES)) {
-          const s = db.createObjectStore(stores.TOMBSTONES, { keyPath: "tombstoneId" });
-          s.createIndex("entityId", "entityId", { unique: false });
-        }
-        if (!db.objectStoreNames.contains(stores.IDEMPOTENT_ATTENDANCE)) {
-          db.createObjectStore(stores.IDEMPOTENT_ATTENDANCE, { keyPath: "attendanceKey" });
-        }
-        if (!db.objectStoreNames.contains(stores.FINANCIAL_LEDGER)) {
-          const s = db.createObjectStore(stores.FINANCIAL_LEDGER, { keyPath: "transactionId" });
-          s.createIndex("studentBarcode", "studentBarcode", { unique: false });
-          s.createIndex("monthKey", "monthKey", { unique: false });
-        }
-        if (!db.objectStoreNames.contains(stores.IDEMPOTENCY_KEYS)) {
-          db.createObjectStore(stores.IDEMPOTENCY_KEYS, { keyPath: "key" });
-        }
-        if (!db.objectStoreNames.contains(stores.EMERGENCY_BACKUPS)) {
-          db.createObjectStore(stores.EMERGENCY_BACKUPS, { keyPath: "backupId" });
-        }
-      };
-
-      req.onsuccess = (e) => {
-        resolve((e.target as IDBOpenDBRequest).result);
-      };
-      req.onerror = () => {
-        resolve(null);
-      };
-    } catch {
-      resolve(null);
-    }
-  });
-
-  return idbPromise;
+  return openIndexedDB();
 }
 
 // Initialize Storage Persistence on app boot

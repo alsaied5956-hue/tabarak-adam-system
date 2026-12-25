@@ -250,9 +250,9 @@ export const DailyAttendanceReport: React.FC<DailyAttendanceReportProps> = ({
         }
       });
 
-      // Synchronize with authentic stored count on student profile if higher
-      const effectivePresent = Math.max(present, s.totalAttendanceDays || 0);
-      const effectiveAbsent = Math.max(absent, s.totalAbsentDays || 0);
+      // Phase 2: Totals come strictly from actual attendance records (never stale counters).
+      const effectivePresent = present;
+      const effectiveAbsent = absent;
       const totalRec = effectivePresent + late + effectiveAbsent + excused;
       const rate = totalRec > 0 ? Math.round(((effectivePresent + late) / totalRec) * 100) : 0;
 

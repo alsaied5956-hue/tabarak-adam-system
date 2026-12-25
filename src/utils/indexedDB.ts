@@ -3,10 +3,12 @@
  * Provides safe, asynchronous, persistent storage in the browser.
  */
 
-const DB_NAME = "AimanCenterDB_v1";
-const DB_VERSION = 1;
-const STORE_OPERATIONS = "pending_operations";
-const STORE_SNAPSHOT = "system_snapshot";
+import { ARCHITECTURE_DB_CONFIG } from "../architecture/dbSchema";
+
+const DB_NAME = ARCHITECTURE_DB_CONFIG.name;
+const DB_VERSION = ARCHITECTURE_DB_CONFIG.version;
+const STORE_OPERATIONS = ARCHITECTURE_DB_CONFIG.stores.PENDING_OPERATIONS;
+const STORE_SNAPSHOT = ARCHITECTURE_DB_CONFIG.stores.SYSTEM_SNAPSHOT;
 
 interface OperationRecord {
   id: string;
@@ -32,11 +34,42 @@ export async function openIndexedDB(): Promise<IDBDatabase | null> {
 
       request.onupgradeneeded = (e: IDBVersionChangeEvent) => {
         const db = (e.target as IDBOpenDBRequest).result;
-        if (!db.objectStoreNames.contains(STORE_OPERATIONS)) {
-          db.createObjectStore(STORE_OPERATIONS, { keyPath: "id" });
+        const stores = ARCHITECTURE_DB_CONFIG.stores;
+
+        if (!db.objectStoreNames.contains(stores.WAL)) {
+          const s = db.createObjectStore(stores.WAL, { keyPath: "walId" });
+          s.createIndex("status", "status", { unique: false });
+          s.createIndex("idempotencyKey", "idempotencyKey", { unique: false });
         }
-        if (!db.objectStoreNames.contains(STORE_SNAPSHOT)) {
-          db.createObjectStore(STORE_SNAPSHOT, { keyPath: "key" });
+        if (!db.objectStoreNames.contains(stores.TOMBSTONES)) {
+          const s = db.createObjectStore(stores.TOMBSTONES, { keyPath: "tombstoneId" });
+          s.createIndex("entityId", "entityId", { unique: false });
+        }
+        if (!db.objectStoreNames.contains(stores.IDEMPOTENT_ATTENDANCE)) {
+          db.createObjectStore(stores.IDEMPOTENT_ATTENDANCE, { keyPath: "attendanceKey" });
+        }
+        if (!db.objectStoreNames.contains(stores.FINANCIAL_LEDGER)) {
+          const s = db.createObjectStore(stores.FINANCIAL_LEDGER, { keyPath: "transactionId" });
+          s.createIndex("studentBarcode", "studentBarcode", { unique: false });
+          s.createIndex("monthKey", "monthKey", { unique: false });
+        }
+        if (!db.objectStoreNames.contains(stores.PARENT_NOTIFICATION_QUEUE)) {
+          db.createObjectStore(stores.PARENT_NOTIFICATION_QUEUE, { keyPath: "eventId" });
+        }
+        if (!db.objectStoreNames.contains(stores.IDEMPOTENCY_KEYS)) {
+          db.createObjectStore(stores.IDEMPOTENCY_KEYS, { keyPath: "key" });
+        }
+        if (!db.objectStoreNames.contains(stores.EMERGENCY_BACKUPS)) {
+          db.createObjectStore(stores.EMERGENCY_BACKUPS, { keyPath: "backupId" });
+        }
+        if (!db.objectStoreNames.contains(stores.CLIENT_STATE)) {
+          db.createObjectStore(stores.CLIENT_STATE, { keyPath: "key" });
+        }
+        if (!db.objectStoreNames.contains(stores.PENDING_OPERATIONS)) {
+          db.createObjectStore(stores.PENDING_OPERATIONS, { keyPath: "id" });
+        }
+        if (!db.objectStoreNames.contains(stores.SYSTEM_SNAPSHOT)) {
+          db.createObjectStore(stores.SYSTEM_SNAPSHOT, { keyPath: "key" });
         }
       };
 
@@ -46,11 +79,13 @@ export async function openIndexedDB(): Promise<IDBDatabase | null> {
       };
 
       request.onerror = (e) => {
-        console.warn("IndexedDB open error (falling back to LocalStorage):", e);
+        console.warn("IndexedDB open error:", e);
+        dbInitPromise = null;
         resolve(null);
       };
     } catch (err) {
-      console.warn("IndexedDB not supported or blocked, using LocalStorage:", err);
+      console.warn("IndexedDB not supported or blocked:", err);
+      dbInitPromise = null;
       resolve(null);
     }
   });

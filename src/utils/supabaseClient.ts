@@ -5,14 +5,10 @@
  */
 
 import { createClient, SupabaseClient, RealtimeChannel } from "@supabase/supabase-js";
-import { SUPABASE_CONFIG, logDatabaseConfiguration } from "./envConfig";
-import centerBackup from "../data/centerBackup.json";
+import { SUPABASE_CONFIG, isSupabaseConfigured, logDatabaseConfiguration } from "./envConfig";
 
 // Log configuration status on startup
 logDatabaseConfiguration();
-
-const DEFAULT_SUPABASE_URL = "https://lzdvmzumwuqycwdecaan.supabase.co";
-const DEFAULT_SUPABASE_ANON_KEY = "sb_publishable_B2ATdO71x3VxvOL18ATZtA_bupiDf3l";
 
 // Sanitize URL: handle accidental markdown links like [url](url) or wrapping quotes
 function sanitizeSupabaseUrl(val: string): string {
@@ -25,34 +21,23 @@ function sanitizeSupabaseUrl(val: string): string {
   return str;
 }
 
-const rawSupabaseUrl =
-  (typeof process !== "undefined" && process.env?.NEXT_PUBLIC_SUPABASE_URL) ||
-  (typeof import.meta !== "undefined" && (import.meta as any)?.env?.NEXT_PUBLIC_SUPABASE_URL) ||
-  (typeof import.meta !== "undefined" && (import.meta as any)?.env?.VITE_SUPABASE_URL) ||
-  SUPABASE_CONFIG?.url ||
-  DEFAULT_SUPABASE_URL;
+const rawSupabaseUrl = SUPABASE_CONFIG.url;
+const rawSupabaseAnonKey = SUPABASE_CONFIG.anonKey;
 
-const rawSupabaseAnonKey =
-  (typeof process !== "undefined" && process.env?.NEXT_PUBLIC_SUPABASE_ANON_KEY) ||
-  (typeof import.meta !== "undefined" && (import.meta as any)?.env?.NEXT_PUBLIC_SUPABASE_ANON_KEY) ||
-  (typeof import.meta !== "undefined" && (import.meta as any)?.env?.VITE_SUPABASE_ANON_KEY) ||
-  SUPABASE_CONFIG?.anonKey ||
-  DEFAULT_SUPABASE_ANON_KEY;
-
-let supabaseUrl = sanitizeSupabaseUrl(rawSupabaseUrl);
-let supabaseAnonKey = (rawSupabaseAnonKey || "").trim().replace(/^["']|["']$/g, "");
+// Safe non-functional placeholder prevents createClient crash when env vars are missing;
+// isSupabaseConfigured stays false so auth/writes fail closed with a clear Arabic error.
+const supabaseUrl =
+  sanitizeSupabaseUrl(rawSupabaseUrl) || "https://unconfigured.supabase.invalid";
+const supabaseAnonKey =
+  (rawSupabaseAnonKey || "").trim().replace(/^["']|["']$/g, "") || "unconfigured-anon-key";
 
 // Track whether optional system_configs table exists in remote Supabase schema cache
 export let isSystemConfigsAvailable = false;
 
-if (!supabaseUrl || !supabaseUrl.startsWith("http")) {
-  console.error("Critical: Invalid Supabase URL provided:", supabaseUrl);
-  supabaseUrl = DEFAULT_SUPABASE_URL;
-}
-
-if (!supabaseAnonKey) {
-  console.error("Critical: Invalid Supabase Anon Key provided. Falling back to default.");
-  supabaseAnonKey = DEFAULT_SUPABASE_ANON_KEY;
+if (!isSupabaseConfigured) {
+  console.warn(
+    "Supabase environment variables are missing. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY."
+  );
 }
 
 /**
@@ -1250,7 +1235,6 @@ export interface SupabaseDirectoryFetchResult {
   attendanceHistory?: Record<string, Record<string, string>>;
   payments: Record<string, Record<string, any>>;
   groupPrices?: Record<string, number>;
-  usersList?: any[];
   count: number;
 }
 
@@ -1310,14 +1294,31 @@ export async function fetchFullDirectoryFromSupabase(): Promise<SupabaseDirector
       const { data: chunk, error: logErr } = await supabase
         .from("attendance_logs")
         .select("barcode, date_key, status")
+        .is("deleted_at", null)
         .order("created_at", { ascending: false })
         .range(logFrom, logFrom + step - 1);
 
-      if (logErr || !chunk || chunk.length === 0) break;
+      if (logErr) {
+        // Fallback only when Phase 2 migration (deleted_at column) has not been applied yet
+        if (String(logErr.message || "").includes("deleted_at")) {
+          const { data: legacyChunk, error: legacyErr } = await supabase
+            .from("attendance_logs")
+            .select("barcode, date_key, status")
+            .order("created_at", { ascending: false })
+            .range(logFrom, logFrom + step - 1);
+          if (legacyErr || !legacyChunk || legacyChunk.length === 0) break;
+          allLogs.push(...legacyChunk);
+          if (legacyChunk.length < step) break;
+          logFrom += step;
+          continue;
+        }
+        console.error("[Supabase] Attendance pagination error:", logErr.message);
+        break;
+      }
+      if (!chunk || chunk.length === 0) break;
       allLogs.push(...chunk);
       if (chunk.length < step) break;
       logFrom += step;
-      if (allLogs.length >= 40000) break;
     }
 
     allLogs.forEach((l) => {
@@ -1363,22 +1364,44 @@ export async function fetchFullDirectoryFromSupabase(): Promise<SupabaseDirector
       );
     };
 
-    // Fetch ALL homework/exams using pagination (all historical & latest exams)
+    // Fetch ALL exams from dedicated public.exams table (paginated to completion, no row cap)
     const allHwRows: any[] = [];
     let hwFrom = 0;
     const hwStep = 1000;
+    let useLegacyHomeworkExams = false;
     while (true) {
-      const { data: chunk, error: hwErr } = await supabase
-        .from("homework")
-        .select("id, student_id, title, score, max_score, date_key, notes, created_at")
-        .order("created_at", { ascending: true })
-        .range(hwFrom, hwFrom + hwStep - 1);
+      if (!useLegacyHomeworkExams) {
+        const { data: chunk, error: exErr } = await supabase
+          .from("exams")
+          .select("id, student_id, exam_title, score, max_score, date_key, notes, created_at")
+          .is("deleted_at", null)
+          .order("created_at", { ascending: true })
+          .range(hwFrom, hwFrom + hwStep - 1);
 
-      if (hwErr || !chunk || chunk.length === 0) break;
-      allHwRows.push(...chunk);
-      if (chunk.length < hwStep) break;
-      hwFrom += hwStep;
-      if (allHwRows.length >= 60000) break;
+        if (exErr) {
+          if (hwFrom === 0 && (String(exErr.message || "").includes("exams") || exErr.code === "42P01")) {
+            useLegacyHomeworkExams = true;
+            continue;
+          }
+          console.error("[Supabase] Exams pagination error:", exErr.message);
+          break;
+        }
+        if (!chunk || chunk.length === 0) break;
+        allHwRows.push(...chunk.map((r) => ({ ...r, title: r.exam_title })));
+        if (chunk.length < hwStep) break;
+        hwFrom += hwStep;
+      } else {
+        const { data: chunk, error: hwErr } = await supabase
+          .from("homework")
+          .select("id, student_id, title, score, max_score, date_key, notes, created_at")
+          .not("score", "is", null)
+          .order("created_at", { ascending: true })
+          .range(hwFrom, hwFrom + hwStep - 1);
+        if (hwErr || !chunk || chunk.length === 0) break;
+        allHwRows.push(...chunk);
+        if (chunk.length < hwStep) break;
+        hwFrom += hwStep;
+      }
     }
 
     // Group and deduplicate authentic exam records per student
@@ -1495,43 +1518,65 @@ export async function fetchFullDirectoryFromSupabase(): Promise<SupabaseDirector
     const paymentsMap: Record<string, Record<string, any>> = {};
     const { data: payRows, error: payErr } = await supabase
       .from("payments")
-      .select("id, month_key, amount_paid, payment_date, notes, received_by, students(barcode)");
+      .select("id, month_key, amount_paid, payment_date, notes, received_by, entry_type, is_card_fee, students(barcode)")
+      .order("payment_date", { ascending: true });
 
     if (!payErr && Array.isArray(payRows)) {
-      payRows.forEach((p) => {
-        const barcode = (p as any).students?.barcode;
+      const netAmounts = new Map<string, number>();
+      const latestRows = new Map<string, any>();
+
+      payRows.forEach((p: any) => {
+        const barcode = p?.students?.barcode;
         const mKey = p.month_key;
-        if (barcode && mKey) {
-          if (!paymentsMap[mKey]) paymentsMap[mKey] = {};
-          paymentsMap[mKey][barcode] = {
-            id: p.id,
-            barcode,
-            month: mKey,
-            monthKey: mKey,
-            amount: Number(p.amount_paid) || 0,
-            date: p.payment_date ? p.payment_date.split("T")[0] : "",
-            time: p.payment_date ? p.payment_date.split("T")[1]?.slice(0, 5) : "",
-            note: p.notes || "",
-            recordedBy: p.received_by || "admin",
-          };
+        if (!barcode || !mKey) return;
+        const storageKey = p.is_card_fee ? `card_${barcode}` : barcode;
+        const mapKey = `${mKey}__${storageKey}`;
+        const prevNet = netAmounts.get(mapKey) || 0;
+        const delta = Number(p.amount_paid) || 0;
+        netAmounts.set(mapKey, prevNet + delta);
+        if (p.entry_type !== "reversal") {
+          latestRows.set(mapKey, p);
         }
+      });
+
+      netAmounts.forEach((net, mapKey) => {
+        if (net <= 0) return; // Fully reversed payment
+        const sepIdx = mapKey.indexOf("__");
+        const mKey = mapKey.slice(0, sepIdx);
+        const storageKey = mapKey.slice(sepIdx + 2);
+        const p = latestRows.get(mapKey);
+        if (!p) return;
+        const barcode = p?.students?.barcode || storageKey.replace(/^card_/, "");
+        if (!paymentsMap[mKey]) paymentsMap[mKey] = {};
+        paymentsMap[mKey][storageKey] = {
+          id: p.id,
+          barcode,
+          month: mKey,
+          monthKey: mKey,
+          amount: net,
+          date: p.payment_date ? p.payment_date.split("T")[0] : "",
+          time: p.payment_date ? p.payment_date.split("T")[1]?.slice(0, 5) : "",
+          note: p.notes || "",
+          isCardFee: Boolean(p.is_card_fee),
+          recordedBy: p.received_by || "admin",
+        };
       });
     }
 
-    // Fetch system configs if available
+    // Fetch system configs if available (exclude legacy 'users' row containing plaintext passwords)
     let groupPrices: Record<string, number> | undefined;
-    let usersList: any[] | undefined;
     if (isSystemConfigsAvailable) {
       try {
-        const { data: cfgData, error: cfgErr } = await supabase.from("system_configs").select("*");
+        const { data: cfgData, error: cfgErr } = await supabase
+          .from("system_configs")
+          .select("id, config_value")
+          .neq("id", "users");
         if (cfgErr) {
           isSystemConfigsAvailable = false;
         } else if (Array.isArray(cfgData)) {
           cfgData.forEach((row) => {
             if (row.id === "group_prices" && row.config_value) {
               groupPrices = row.config_value;
-            } else if (row.id === "users" && Array.isArray(row.config_value)) {
-              usersList = row.config_value;
             }
           });
         }
@@ -1546,7 +1591,6 @@ export async function fetchFullDirectoryFromSupabase(): Promise<SupabaseDirector
       attendanceHistory,
       payments: paymentsMap,
       groupPrices,
-      usersList,
       count: mappedStudents.length,
     };
   } catch (err) {

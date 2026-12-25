@@ -43,26 +43,44 @@ function resolveEnvValue(keys: string[], fallback: string = ""): string {
 }
 
 // -------------------------------------------------------------
-// Supabase Configuration
+// Supabase Configuration (NO hardcoded keys, NEVER service_role!)
+// Note: Vite only statically replaces direct `import.meta.env.VITE_*` accesses.
 // -------------------------------------------------------------
-const DEFAULT_SUPABASE_URL = "https://lzdvmzumwuqycwdecaan.supabase.co";
-const DEFAULT_SUPABASE_ANON_KEY = "sb_publishable_B2ATdO71x3VxvOL18ATZtA_bupiDf3l";
+const staticViteSupabaseUrl =
+  typeof import.meta !== "undefined" && import.meta.env
+    ? (import.meta.env.VITE_SUPABASE_URL as string | undefined) ||
+      (import.meta.env.NEXT_PUBLIC_SUPABASE_URL as string | undefined) ||
+      ""
+    : "";
+
+const staticViteSupabaseAnonKey =
+  typeof import.meta !== "undefined" && import.meta.env
+    ? (import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined) ||
+      (import.meta.env.NEXT_PUBLIC_SUPABASE_ANON_KEY as string | undefined) ||
+      ""
+    : "";
 
 export const SUPABASE_CONFIG = {
-  url: resolveEnvValue(
-    ["NEXT_PUBLIC_SUPABASE_URL", "VITE_SUPABASE_URL", "SUPABASE_URL"],
-    DEFAULT_SUPABASE_URL
-  ),
-  anonKey: resolveEnvValue(
-    ["NEXT_PUBLIC_SUPABASE_ANON_KEY", "VITE_SUPABASE_ANON_KEY", "SUPABASE_ANON_KEY", "SUPABASE_SERVICE_KEY"],
-    DEFAULT_SUPABASE_ANON_KEY
-  ),
+  url:
+    sanitizeEnvValue(staticViteSupabaseUrl) ||
+    resolveEnvValue(
+      ["VITE_SUPABASE_URL", "NEXT_PUBLIC_SUPABASE_URL", "SUPABASE_URL"],
+      ""
+    ),
+  anonKey:
+    sanitizeEnvValue(staticViteSupabaseAnonKey) ||
+    resolveEnvValue(
+      ["VITE_SUPABASE_ANON_KEY", "NEXT_PUBLIC_SUPABASE_ANON_KEY", "SUPABASE_ANON_KEY"],
+      ""
+    ),
   isDefaultFallback: false,
 };
 
-SUPABASE_CONFIG.isDefaultFallback =
-  SUPABASE_CONFIG.url === DEFAULT_SUPABASE_URL &&
-  !resolveEnvValue(["NEXT_PUBLIC_SUPABASE_URL", "VITE_SUPABASE_URL", "SUPABASE_URL"]);
+export const isSupabaseConfigured: boolean = Boolean(
+  SUPABASE_CONFIG.url &&
+    SUPABASE_CONFIG.url.startsWith("http") &&
+    SUPABASE_CONFIG.anonKey
+);
 
 // -------------------------------------------------------------
 // Firebase Configuration
