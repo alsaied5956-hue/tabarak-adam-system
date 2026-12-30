@@ -1166,21 +1166,29 @@ async function startServer() {
     if (!cachedServerState.scanLogTimes) cachedServerState.scanLogTimes = {};
 
     // Update in-memory state atomically
+    const prevTodayStatus = cachedServerState.attendanceToday[cleanB];
     cachedServerState.attendanceToday[cleanB] = st;
     cachedServerState.attendanceHistory[todayKey][cleanB] = st;
     cachedServerState.scanLogTimes[cleanB] = isoTime;
+
+    // A fresh scan supersedes any earlier clear timestamp for this barcode
+    if (cachedServerState.clearedScanBarcodes && cachedServerState.clearedScanBarcodes[cleanB]) {
+      delete cachedServerState.clearedScanBarcodes[cleanB];
+    }
 
     if (!cachedServerState.scanLogOrder.includes(cleanB)) {
       cachedServerState.scanLogOrder = [cleanB, ...cachedServerState.scanLogOrder];
     }
 
-    // Increment student attendance count if present in server cache
-    if (Array.isArray(cachedServerState.students)) {
+    // Only increment student attendance count if today's status actually changed
+    if (Array.isArray(cachedServerState.students) && prevTodayStatus !== st) {
       const studentObj = cachedServerState.students.find((s: any) => String(s.barcode).trim() === cleanB);
       if (studentObj) {
-        if (st === "حضور" || st === "تأخير") {
+        const wasPresent = prevTodayStatus === "حضور" || prevTodayStatus === "تأخير";
+        const isPresent = st === "حضور" || st === "تأخير";
+        if (isPresent && !wasPresent) {
           studentObj.totalAttendanceDays = (studentObj.totalAttendanceDays || 0) + 1;
-        } else if (st === "غائب") {
+        } else if (st === "غائب" && prevTodayStatus !== "غائب" && prevTodayStatus !== "غياب") {
           studentObj.totalAbsentDays = (studentObj.totalAbsentDays || 0) + 1;
         }
       }

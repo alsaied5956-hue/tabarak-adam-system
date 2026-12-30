@@ -42,7 +42,9 @@ import {
   pullLatestCloudDataImmediately,
   hydrateFromIndexedDB,
   SyncStatus,
+  SystemData,
   checkIsLocalServerHubAvailable,
+  getSyncAuthHeaders,
 } from "./utils/storage";
 import {
   getTodayKey,
@@ -171,7 +173,46 @@ export default function App() {
         return;
       }
       try {
-        const profile = await fetchStaffProfileByUserId(session.user.id);
+        const profilePromise = fetchStaffProfileByUserId(session.user.id);
+        // On slow networks, don't freeze the app indefinitely when a cached profile exists
+        const slowTimer = new Promise<"__SLOW__">((resolve) =>
+          setTimeout(() => resolve("__SLOW__"), 5000)
+        );
+        const raceResult = await Promise.race([profilePromise, slowTimer]);
+        if (!active) return;
+
+        let profile: UserAccount | null;
+        if (raceResult === "__SLOW__") {
+          const cached = await loadCachedStaffProfileForOffline(session.user.id);
+          if (active && cached) {
+            setCurrentUser(cached);
+            setAuthReady(true);
+            // Keep verifying against the server in the background
+            profilePromise
+              .then(async (freshProfile) => {
+                if (!active) return;
+                if (!freshProfile || freshProfile.isActive === false) {
+                  await signOutStaff().catch(() => {});
+                  setCurrentUser(null);
+                } else {
+                  setCurrentUser(freshProfile);
+                  if (freshProfile.role === "admin") {
+                    fetchAllStaffProfiles()
+                      .then((list) => {
+                        if (active) setUsersList(list);
+                      })
+                      .catch(() => {});
+                  }
+                }
+              })
+              .catch(() => {});
+            return;
+          }
+          profile = await profilePromise;
+        } else {
+          profile = raceResult;
+        }
+
         if (!active) return;
         if (!profile || profile.isActive === false) {
           await signOutStaff().catch(() => {});
@@ -301,18 +342,24 @@ export default function App() {
     }
   }, [theme]);
 
-  // Core Datasets with guaranteed initial default arrays/objects loaded immediately on 0ms first render
-  const [students, setStudents] = useState<Student[]>(() => loadInitialData().students || []);
-  const [attendanceToday, setAttendanceToday] = useState<Record<string, string>>(() => loadInitialData().attendanceToday || {});
-  const [attendanceHistory, setAttendanceHistory] = useState<Record<string, Record<string, string>>>(() => loadInitialData().attendanceHistory || {});
-  const [scanLogOrder, setScanLogOrder] = useState<string[]>(() => loadInitialData().scanLogOrder || []);
-  const [scanLogTimes, setScanLogTimes] = useState<Record<string, string>>(() => loadInitialData().scanLogTimes || {});
-  const [payments, setPayments] = useState<Record<string, Record<string, PaymentRecord>>>(() => loadInitialData().payments || {});
-  const [groupPrices, setGroupPrices] = useState<Record<GradeName, number>>(() => loadInitialData().groupPrices || ({} as Record<GradeName, number>));
+  // Core Datasets loaded once on 0ms initial render
+  const initialBootDataRef = useRef<SystemData | null>(null);
+  if (!initialBootDataRef.current) {
+    initialBootDataRef.current = loadInitialData();
+  }
+  const initialBootData = initialBootDataRef.current;
+
+  const [students, setStudents] = useState<Student[]>(() => initialBootData.students || []);
+  const [attendanceToday, setAttendanceToday] = useState<Record<string, string>>(() => initialBootData.attendanceToday || {});
+  const [attendanceHistory, setAttendanceHistory] = useState<Record<string, Record<string, string>>>(() => initialBootData.attendanceHistory || {});
+  const [scanLogOrder, setScanLogOrder] = useState<string[]>(() => initialBootData.scanLogOrder || []);
+  const [scanLogTimes, setScanLogTimes] = useState<Record<string, string>>(() => initialBootData.scanLogTimes || {});
+  const [payments, setPayments] = useState<Record<string, Record<string, PaymentRecord>>>(() => initialBootData.payments || {});
+  const [groupPrices, setGroupPrices] = useState<Record<GradeName, number>>(() => initialBootData.groupPrices || ({} as Record<GradeName, number>));
   const [usersList, setUsersList] = useState<UserAccount[]>([]);
-  const [platformMessages, setPlatformMessages] = useState<PlatformMessage[]>(() => loadInitialData().platformMessages || []);
-  const [pendingWhatsAppMessages, setPendingWhatsAppMessages] = useState<PendingWhatsAppMessage[]>(() => loadInitialData().pendingWhatsAppMessages || []);
-  const [gradeWhatsAppLinks, setGradeWhatsAppLinks] = useState<Record<string, string>>(() => loadInitialData().gradeWhatsAppLinks || {});
+  const [platformMessages, setPlatformMessages] = useState<PlatformMessage[]>(() => initialBootData.platformMessages || []);
+  const [pendingWhatsAppMessages, setPendingWhatsAppMessages] = useState<PendingWhatsAppMessage[]>(() => initialBootData.pendingWhatsAppMessages || []);
+  const [gradeWhatsAppLinks, setGradeWhatsAppLinks] = useState<Record<string, string>>(() => initialBootData.gradeWhatsAppLinks || {});
   const [isWhatsAppOutboxOpen, setIsWhatsAppOutboxOpen] = useState<boolean>(false);
 
   // Print PDF Modal State
@@ -328,37 +375,34 @@ export default function App() {
 
   // 1. Initial Local Data Load (Instant Speed 0ms) + Guaranteed Auto-Push of Local Disk Data to Cloud
   useEffect(() => {
-    const data = loadInitialData();
-    if (data) {
-      setStudents(data.students || []);
-      setAttendanceToday(data.attendanceToday || {});
-      setAttendanceHistory(data.attendanceHistory || {});
-      setScanLogOrder(data.scanLogOrder || []);
-      setScanLogTimes(data.scanLogTimes || {});
-      clearedScanBarcodesRef.current = { ...(data.clearedScanBarcodes || {}) };
-      setPayments(data.payments || {});
-      setGroupPrices(data.groupPrices || ({} as Record<GradeName, number>));
-      setPlatformMessages(data.platformMessages || []);
-      setPendingWhatsAppMessages(data.pendingWhatsAppMessages || []);
-      setGradeWhatsAppLinks(data.gradeWhatsAppLinks || {});
-      if (data.activeSessionSlotId) {
-        setActiveSessionSlotId(data.activeSessionSlotId);
-      }
+    const data = initialBootDataRef.current;
+    if (data?.activeSessionSlotId) {
+      setActiveSessionSlotId(data.activeSessionSlotId);
     }
 
     // Restore full historical snapshot from IndexedDB if localStorage was capped by quota
     hydrateFromIndexedDB().catch(() => {});
 
-    // 1. Fetch authoritative student directory, today's attendance, and payments from Supabase
-    fetchFullDirectoryFromSupabase().then((res) => {
-      if (res && Array.isArray(res.students)) {
-        // Authoritative student list directly from Supabase - no stale cache resurrection
+    // Automatically send whatever was saved on local disk to Cloud if pending
+    autoPushLocalDiskOnStartup().catch(() => {});
+  }, []);
+
+  // Fetch authoritative Supabase directory, scanner queue & authenticated hub state once staff login is ready
+  useEffect(() => {
+    if (!currentUser?.id) return;
+    pullLatestCloudDataImmediately(true).catch(() => {});
+    cloudFetchSystemConfigs().then((configs) => {
+      if (configs.groupPrices && Object.keys(configs.groupPrices).length > 0) {
+        setGroupPrices(configs.groupPrices);
+      }
+    }).catch(() => {});
+    fetchFullDirectoryFromSupabase()
+      .then((res) => {
+        if (!res || !Array.isArray(res.students)) return;
         const authoritativeList = res.students as Student[];
         setStudents(authoritativeList);
         appStudentsRef.current = authoritativeList;
-        // Save authoritative students locally without overwriting the cloud with stale local attendance
         saveStudentsData(authoritativeList);
-
         if (res.attendanceToday && Object.keys(res.attendanceToday).length > 0) {
           setAttendanceToday((prev) => {
             const next = { ...prev, ...res.attendanceToday };
@@ -366,7 +410,6 @@ export default function App() {
             return next;
           });
         }
-
         if (res.payments && Object.keys(res.payments).length > 0) {
           setPayments((prev) => {
             const nextPayments = { ...prev };
@@ -377,7 +420,6 @@ export default function App() {
             return nextPayments;
           });
         }
-
         if (res.attendanceHistory && Object.keys(res.attendanceHistory).length > 0) {
           const today = getTodayKey();
           const cleanHistory = { ...res.attendanceHistory };
@@ -387,25 +429,42 @@ export default function App() {
           setAttendanceHistory(cleanHistory);
           attendanceHistoryRef.current = cleanHistory;
         }
-
         if (res.groupPrices && Object.keys(res.groupPrices).length > 0) {
           setGroupPrices(res.groupPrices as any);
         }
-      }
-    }).catch(() => {});
+        if (Array.isArray(res.scanLogOrder) && res.scanLogOrder.length > 0) {
+          const clearedMap = clearedScanBarcodesRef.current || {};
+          const incomingTimes = res.scanLogTimes || {};
+          const mergedTimes = { ...scanLogTimesRef.current };
+          for (const [b, iso] of Object.entries(incomingTimes)) {
+            if (!iso) continue;
+            const existingIso = mergedTimes[b];
+            if (!existingIso || new Date(iso).getTime() >= new Date(existingIso).getTime()) {
+              mergedTimes[b] = iso;
+            }
+          }
+          const isAllowedInQueue = (rawB: string) => {
+            const cleanB = String(rawB).trim();
+            if (!cleanB) return false;
+            const clearedAt = clearedMap[cleanB];
+            if (!clearedAt) return true;
+            const tIso = mergedTimes[cleanB];
+            const tMs = tIso ? new Date(tIso).getTime() : 0;
+            if (!tMs || isNaN(tMs)) return false;
+            return tMs > clearedAt + 2000;
+          };
+          const mergedOrder = Array.from(
+            new Set([...scanLogOrderRef.current, ...res.scanLogOrder.map((b) => String(b).trim())])
+          ).filter(isAllowedInQueue);
 
-    // Fetch authoritative system configs (groupPrices) from Supabase
-    cloudFetchSystemConfigs().then((configs) => {
-      if (configs.groupPrices && Object.keys(configs.groupPrices).length > 0) {
-        setGroupPrices(configs.groupPrices);
-      }
-    }).catch(() => {});
-
-    // 2. Immediately pull latest cloud state if device was turned off/offline
-    pullLatestCloudDataImmediately().catch(() => {});
-    // 3. Automatically send whatever was saved on local disk to Cloud if pending
-    autoPushLocalDiskOnStartup().catch(() => {});
-  }, []);
+          scanLogTimesRef.current = mergedTimes;
+          scanLogOrderRef.current = mergedOrder;
+          setScanLogTimes(mergedTimes);
+          setScanLogOrder(mergedOrder);
+        }
+      })
+      .catch(() => {});
+  }, [currentUser?.id]);
 
   // 2. Subscribe to sync status & offline/online events
   useEffect(() => {
@@ -714,7 +773,7 @@ export default function App() {
   scanLogOrderRef.current = scanLogOrder;
   const scanLogTimesRef = useRef(scanLogTimes);
   scanLogTimesRef.current = scanLogTimes;
-  const clearedScanBarcodesRef = useRef<Record<string, number>>(loadInitialData().clearedScanBarcodes || {});
+  const clearedScanBarcodesRef = useRef<Record<string, number>>(initialBootData.clearedScanBarcodes || {});
   const paymentsRef = useRef(payments);
   paymentsRef.current = payments;
 
@@ -1239,20 +1298,25 @@ export default function App() {
 
       // ⚡ Atomic High-Speed Broadcast to Server Hub (< 2ms) (if local server active)
       if (checkIsLocalServerHubAvailable()) {
-        fetch("/api/sync/live-scan", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            barcode: cleanBarcode,
-            status,
-            timeIso,
-            name: fullStudent?.name || `طالب ${cleanBarcode}`,
-            grade: fullStudent?.groupGrade || "",
-            days: fullStudent?.groupDays || "",
-            scannedBy: currentUser?.username || "الماسح",
-            sourceDeviceId: getPersistentDeviceId(),
-          }),
-        }).catch(() => {});
+        getSyncAuthHeaders({ "Content-Type": "application/json" })
+          .then((headers) => {
+            if (!headers.Authorization) return;
+            return fetch("/api/sync/live-scan", {
+              method: "POST",
+              headers,
+              body: JSON.stringify({
+                barcode: cleanBarcode,
+                status,
+                timeIso,
+                name: fullStudent?.name || `طالب ${cleanBarcode}`,
+                grade: fullStudent?.groupGrade || "",
+                days: fullStudent?.groupDays || "",
+                scannedBy: currentUser?.username || "الماسح",
+                sourceDeviceId: getPersistentDeviceId(),
+              }),
+            });
+          })
+          .catch(() => {});
       }
 
       // ⚡ Durable Local-First Outbox Write (UUID v4, IndexedDB, retry with backoff)

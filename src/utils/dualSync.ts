@@ -19,7 +19,7 @@
  */
 
 import { doc, setDoc, deleteDoc, getDoc, writeBatch } from "firebase/firestore";
-import { purgeTombstoneBarcode, checkIsLocalServerHubAvailable } from "./storage";
+import { purgeTombstoneBarcode, checkIsLocalServerHubAvailable, getSyncAuthHeaders } from "./storage";
 import {
   db,
   ensureFirebaseAuth,
@@ -180,20 +180,25 @@ export function dualSyncLiveScan(params: ScanSyncParams) {
 
   // 2.5️⃣ Atomic Multi-Device Local Server Hub Broadcast (<2ms)
   if (typeof window !== "undefined" && checkIsLocalServerHubAvailable()) {
-    fetch("/api/sync/live-scan", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        barcode: b,
-        status: normalizedStatus,
-        timeIso: params.timeIso,
-        name: params.name,
-        grade: params.grade,
-        days: params.days,
-        scannedBy: params.scannedBy || "الماسح",
-        sourceDeviceId: params.sourceDeviceId || getPersistentDeviceId(),
-      }),
-    }).catch(() => {});
+    getSyncAuthHeaders({ "Content-Type": "application/json" })
+      .then((headers) => {
+        if (!headers.Authorization) return;
+        return fetch("/api/sync/live-scan", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            barcode: b,
+            status: normalizedStatus,
+            timeIso: params.timeIso,
+            name: params.name,
+            grade: params.grade,
+            days: params.days,
+            scannedBy: params.scannedBy || "الماسح",
+            sourceDeviceId: params.sourceDeviceId || getPersistentDeviceId(),
+          }),
+        });
+      })
+      .catch(() => {});
   }
 
   // 3️⃣ Firebase live_events/today stream

@@ -1233,6 +1233,8 @@ export interface SupabaseDirectoryFetchResult {
   students: any[];
   attendanceToday: Record<string, string>;
   attendanceHistory?: Record<string, Record<string, string>>;
+  scanLogOrder?: string[];
+  scanLogTimes?: Record<string, string>;
   payments: Record<string, Record<string, any>>;
   groupPrices?: Record<string, number>;
   count: number;
@@ -1241,36 +1243,158 @@ export interface SupabaseDirectoryFetchResult {
 /**
  * Fetch authoritative student directory, attendance logs (today + history),
  * payments, exam grades, and system configs directly from Supabase PostgreSQL.
- * Runs on application boot across all devices to guarantee a single cloud source of truth.
+ * Runs independent table reads in parallel for faster startup on slow connections.
  */
 export async function fetchFullDirectoryFromSupabase(): Promise<SupabaseDirectoryFetchResult | null> {
   try {
-    let allStudentsRows: any[] = [];
-    let from = 0;
-    const pageSize = 1000;
-    while (true) {
-      const { data, error } = await supabase
-        .from("students")
-        .select("*")
-        .range(from, from + pageSize - 1);
-
-      if (error) {
-        console.warn("Supabase fetch students warning:", error.message);
-        break;
+    const fetchAllStudents = async () => {
+      const rows: any[] = [];
+      let from = 0;
+      const pageSize = 1000;
+      while (true) {
+        const { data, error } = await supabase
+          .from("students")
+          .select("*")
+          .range(from, from + pageSize - 1);
+        if (error) {
+          console.warn("Supabase fetch students warning:", error.message);
+          break;
+        }
+        if (!data || data.length === 0) break;
+        rows.push(...data);
+        if (data.length < pageSize) break;
+        from += pageSize;
       }
-      if (!data || data.length === 0) break;
-      allStudentsRows = allStudentsRows.concat(data);
-      if (data.length < pageSize) break;
-      from += pageSize;
-    }
+      return rows;
+    };
+
+    const fetchAllAttendanceLogs = async () => {
+      const rows: { barcode: string; date_key: string; status: string; created_at?: string | null }[] = [];
+      let logFrom = 0;
+      const step = 1000;
+      while (true) {
+        const { data: chunk, error: logErr } = await supabase
+          .from("attendance_logs")
+          .select("barcode, date_key, status, created_at")
+          .is("deleted_at", null)
+          .order("created_at", { ascending: false })
+          .range(logFrom, logFrom + step - 1);
+
+        if (logErr) {
+          // Fallback only when Phase 2 migration (deleted_at column) has not been applied yet
+          if (String(logErr.message || "").includes("deleted_at")) {
+            const { data: legacyChunk, error: legacyErr } = await supabase
+              .from("attendance_logs")
+              .select("barcode, date_key, status, created_at")
+              .order("created_at", { ascending: false })
+              .range(logFrom, logFrom + step - 1);
+            if (legacyErr || !legacyChunk || legacyChunk.length === 0) break;
+            rows.push(...legacyChunk);
+            if (legacyChunk.length < step) break;
+            logFrom += step;
+            continue;
+          }
+          console.error("[Supabase] Attendance pagination error:", logErr.message);
+          break;
+        }
+        if (!chunk || chunk.length === 0) break;
+        rows.push(...chunk);
+        if (chunk.length < step) break;
+        logFrom += step;
+      }
+      return rows;
+    };
+
+    const fetchAllExamRows = async () => {
+      const rows: any[] = [];
+      let hwFrom = 0;
+      const hwStep = 1000;
+      let useLegacyHomeworkExams = false;
+      while (true) {
+        if (!useLegacyHomeworkExams) {
+          const { data: chunk, error: exErr } = await supabase
+            .from("exams")
+            .select("id, student_id, exam_title, score, max_score, date_key, notes, created_at")
+            .is("deleted_at", null)
+            .order("created_at", { ascending: true })
+            .range(hwFrom, hwFrom + hwStep - 1);
+
+          if (exErr) {
+            if (hwFrom === 0 && (String(exErr.message || "").includes("exams") || exErr.code === "42P01")) {
+              useLegacyHomeworkExams = true;
+              continue;
+            }
+            console.error("[Supabase] Exams pagination error:", exErr.message);
+            break;
+          }
+          if (!chunk || chunk.length === 0) break;
+          rows.push(...chunk.map((r) => ({ ...r, title: r.exam_title })));
+          if (chunk.length < hwStep) break;
+          hwFrom += hwStep;
+        } else {
+          const { data: chunk, error: hwErr } = await supabase
+            .from("homework")
+            .select("id, student_id, title, score, max_score, date_key, notes, created_at")
+            .not("score", "is", null)
+            .order("created_at", { ascending: true })
+            .range(hwFrom, hwFrom + hwStep - 1);
+
+          if (hwErr || !chunk || chunk.length === 0) break;
+          rows.push(...chunk);
+          if (chunk.length < hwStep) break;
+          hwFrom += hwStep;
+        }
+      }
+      return rows;
+    };
+
+    const fetchPayments = async () => {
+      const { data: payRows, error: payErr } = await supabase
+        .from("payments")
+        .select("id, month_key, amount_paid, payment_date, notes, received_by, entry_type, is_card_fee, students(barcode)")
+        .order("payment_date", { ascending: true });
+      return !payErr && Array.isArray(payRows) ? payRows : [];
+    };
+
+    const fetchGroupPrices = async (): Promise<Record<string, number> | undefined> => {
+      if (!isSystemConfigsAvailable) return undefined;
+      try {
+        const { data: cfgData, error: cfgErr } = await supabase
+          .from("system_configs")
+          .select("id, config_value")
+          .neq("id", "users");
+        if (cfgErr) {
+          isSystemConfigsAvailable = false;
+          return undefined;
+        }
+        if (Array.isArray(cfgData)) {
+          const priceRow = cfgData.find((row) => row.id === "group_prices" && row.config_value);
+          return priceRow ? priceRow.config_value : undefined;
+        }
+      } catch {
+        isSystemConfigsAvailable = false;
+      }
+      return undefined;
+    };
+
+    // Fetch all independent tables concurrently so slow connections don't multiply wait time
+    const [allStudentsRows, allLogs, allHwRows, payRows, groupPrices] = await Promise.all([
+      fetchAllStudents(),
+      fetchAllAttendanceLogs(),
+      fetchAllExamRows(),
+      fetchPayments(),
+      fetchGroupPrices(),
+    ]);
 
     if (allStudentsRows.length === 0) {
-      // Direct fresh pull: If no students in Supabase, return empty array without injecting mock fallback
       return {
         students: [],
         attendanceToday: {},
         attendanceHistory: {},
+        scanLogOrder: [],
+        scanLogTimes: {},
         payments: {},
+        groupPrices,
         count: 0,
       };
     }
@@ -1284,43 +1408,12 @@ export async function fetchFullDirectoryFromSupabase(): Promise<SupabaseDirector
     const todayKey = getTodayDateKey();
     const attendanceToday: Record<string, string> = {};
     const attendanceHistory: Record<string, Record<string, string>> = {};
+    const scanLogOrder: string[] = [];
+    const seenTodayScan = new Set<string>();
+    const scanLogTimes: Record<string, string> = {};
     const studentAttendanceCounts = new Map<string, { present: number; absent: number }>();
 
-    // Fetch all attendance logs using pagination to construct complete, authentic history
-    const allLogs: { barcode: string; date_key: string; status: string }[] = [];
-    let logFrom = 0;
-    const step = 1000;
-    while (true) {
-      const { data: chunk, error: logErr } = await supabase
-        .from("attendance_logs")
-        .select("barcode, date_key, status")
-        .is("deleted_at", null)
-        .order("created_at", { ascending: false })
-        .range(logFrom, logFrom + step - 1);
-
-      if (logErr) {
-        // Fallback only when Phase 2 migration (deleted_at column) has not been applied yet
-        if (String(logErr.message || "").includes("deleted_at")) {
-          const { data: legacyChunk, error: legacyErr } = await supabase
-            .from("attendance_logs")
-            .select("barcode, date_key, status")
-            .order("created_at", { ascending: false })
-            .range(logFrom, logFrom + step - 1);
-          if (legacyErr || !legacyChunk || legacyChunk.length === 0) break;
-          allLogs.push(...legacyChunk);
-          if (legacyChunk.length < step) break;
-          logFrom += step;
-          continue;
-        }
-        console.error("[Supabase] Attendance pagination error:", logErr.message);
-        break;
-      }
-      if (!chunk || chunk.length === 0) break;
-      allLogs.push(...chunk);
-      if (chunk.length < step) break;
-      logFrom += step;
-    }
-
+    // allLogs is ordered by created_at DESC (newest first)
     allLogs.forEach((l) => {
       if (l.barcode && l.date_key) {
         const b = String(l.barcode).trim();
@@ -1333,7 +1426,17 @@ export async function fetchFullDirectoryFromSupabase(): Promise<SupabaseDirector
         attendanceHistory[l.date_key][b] = l.status;
 
         if (l.date_key === todayKey) {
-          attendanceToday[b] = l.status;
+          if (!attendanceToday[b]) {
+            attendanceToday[b] = l.status;
+          }
+          // Rebuild today's scanner queue (newest-first) for present/late scans
+          if ((l.status === "حضور" || l.status === "تأخير") && !seenTodayScan.has(b)) {
+            seenTodayScan.add(b);
+            scanLogOrder.push(b);
+            if (l.created_at) {
+              scanLogTimes[b] = l.created_at;
+            }
+          }
         }
 
         const counts = studentAttendanceCounts.get(b) || { present: 0, absent: 0 };
@@ -1363,46 +1466,6 @@ export async function fetchFullDirectoryFromSupabase(): Promise<SupabaseDirector
         notes.includes("امتحان")
       );
     };
-
-    // Fetch ALL exams from dedicated public.exams table (paginated to completion, no row cap)
-    const allHwRows: any[] = [];
-    let hwFrom = 0;
-    const hwStep = 1000;
-    let useLegacyHomeworkExams = false;
-    while (true) {
-      if (!useLegacyHomeworkExams) {
-        const { data: chunk, error: exErr } = await supabase
-          .from("exams")
-          .select("id, student_id, exam_title, score, max_score, date_key, notes, created_at")
-          .is("deleted_at", null)
-          .order("created_at", { ascending: true })
-          .range(hwFrom, hwFrom + hwStep - 1);
-
-        if (exErr) {
-          if (hwFrom === 0 && (String(exErr.message || "").includes("exams") || exErr.code === "42P01")) {
-            useLegacyHomeworkExams = true;
-            continue;
-          }
-          console.error("[Supabase] Exams pagination error:", exErr.message);
-          break;
-        }
-        if (!chunk || chunk.length === 0) break;
-        allHwRows.push(...chunk.map((r) => ({ ...r, title: r.exam_title })));
-        if (chunk.length < hwStep) break;
-        hwFrom += hwStep;
-      } else {
-        const { data: chunk, error: hwErr } = await supabase
-          .from("homework")
-          .select("id, student_id, title, score, max_score, date_key, notes, created_at")
-          .not("score", "is", null)
-          .order("created_at", { ascending: true })
-          .range(hwFrom, hwFrom + hwStep - 1);
-        if (hwErr || !chunk || chunk.length === 0) break;
-        allHwRows.push(...chunk);
-        if (chunk.length < hwStep) break;
-        hwFrom += hwStep;
-      }
-    }
 
     // Group and deduplicate authentic exam records per student
     const studentExamRecordsMap = new Map<
@@ -1516,12 +1579,7 @@ export async function fetchFullDirectoryFromSupabase(): Promise<SupabaseDirector
     });
 
     const paymentsMap: Record<string, Record<string, any>> = {};
-    const { data: payRows, error: payErr } = await supabase
-      .from("payments")
-      .select("id, month_key, amount_paid, payment_date, notes, received_by, entry_type, is_card_fee, students(barcode)")
-      .order("payment_date", { ascending: true });
-
-    if (!payErr && Array.isArray(payRows)) {
+    if (payRows.length > 0) {
       const netAmounts = new Map<string, number>();
       const latestRows = new Map<string, any>();
 
@@ -1563,32 +1621,12 @@ export async function fetchFullDirectoryFromSupabase(): Promise<SupabaseDirector
       });
     }
 
-    // Fetch system configs if available (exclude legacy 'users' row containing plaintext passwords)
-    let groupPrices: Record<string, number> | undefined;
-    if (isSystemConfigsAvailable) {
-      try {
-        const { data: cfgData, error: cfgErr } = await supabase
-          .from("system_configs")
-          .select("id, config_value")
-          .neq("id", "users");
-        if (cfgErr) {
-          isSystemConfigsAvailable = false;
-        } else if (Array.isArray(cfgData)) {
-          cfgData.forEach((row) => {
-            if (row.id === "group_prices" && row.config_value) {
-              groupPrices = row.config_value;
-            }
-          });
-        }
-      } catch {
-        isSystemConfigsAvailable = false;
-      }
-    }
-
     return {
       students: mappedStudents,
       attendanceToday,
       attendanceHistory,
+      scanLogOrder,
+      scanLogTimes,
       payments: paymentsMap,
       groupPrices,
       count: mappedStudents.length,

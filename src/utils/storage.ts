@@ -38,6 +38,7 @@ import {
 } from "./smartSyncBatcher";
 import { getUnifiedDeviceId } from "./deviceIdentity";
 import { broadcastFullState, subscribeToFullState } from "./supabaseClient";
+import { getCurrentAccessToken, onAuthStateChange } from "./auth";
 import { bulkUploadToSupabase, parseBackupFileText } from "../services/supabaseBulkMigrationService";
 
 export {
@@ -1153,16 +1154,30 @@ export async function probeServerHubAvailability(): Promise<boolean> {
   return isLocalServerHubAvailable;
 }
 
+export async function getSyncAuthHeaders(
+  extra: Record<string, string> = {}
+): Promise<Record<string, string>> {
+  try {
+    const token = await getCurrentAccessToken();
+    if (token) {
+      return { ...extra, Authorization: `Bearer ${token}` };
+    }
+  } catch {}
+  return { ...extra };
+}
+
 /**
  * Push system data to the High-Speed Zero-Quota Server Hub (< 50ms broadcast across devices)
- * Only attempts if an Express server was verified to be available
+ * Only attempts if an Express server was verified to be available and staff session is active.
  */
 export async function pushToServerSyncHub(data: SystemData): Promise<boolean> {
   if (typeof window === "undefined" || !isLocalServerHubAvailable) return false;
   try {
+    const headers = await getSyncAuthHeaders({ "Content-Type": "application/json" });
+    if (!headers.Authorization) return false;
     const res = await fetch("/api/sync/push", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify({
         data,
         sourceDeviceId: CLIENT_ID,
@@ -2389,12 +2404,12 @@ export function restartCloudListener(): void {
  * decompresses it, merges it seamlessly with local disk data, and notifies all screens.
  * Especially crucial when a sleeping or powered-off device wakes up or opens the application!
  */
-export async function pullLatestCloudDataImmediately(): Promise<boolean> {
+export async function pullLatestCloudDataImmediately(forceBypassCooldown: boolean = false): Promise<boolean> {
   if (typeof window === "undefined" || !navigator.onLine) return false;
 
   const now = Date.now();
   // Cooldown: Do not spam getDoc if we pulled within 15 seconds
-  if (now - lastSuccessfulPullTime < 15000 && !pullInFlightPromise) {
+  if (!forceBypassCooldown && now - lastSuccessfulPullTime < 15000 && !pullInFlightPromise) {
     return true;
   }
 
@@ -2404,15 +2419,18 @@ export async function pullLatestCloudDataImmediately(): Promise<boolean> {
 
   pullInFlightPromise = (async () => {
     try {
-      // 1. First pull from Zero-Quota Server Hub (< 25ms, real-time cache)
+      // 1. First pull from Zero-Quota Server Hub (< 25ms, real-time cache) with Bearer auth
       try {
-        const sRes = await fetch("/api/sync/state", { cache: "no-store" });
-        if (sRes.ok) {
-          const sJson = await sRes.json();
-          if (sJson?.ok && sJson?.data) {
-            applyIncomingRemoteState(sJson.data);
-            lastSnapshotReceivedAt = Date.now();
-            lastSuccessfulPullTime = Date.now();
+        const headers = await getSyncAuthHeaders();
+        if (headers.Authorization) {
+          const sRes = await fetch("/api/sync/state", { headers, cache: "no-store" });
+          if (sRes.ok) {
+            const sJson = await sRes.json();
+            if (sJson?.ok && sJson?.data) {
+              applyIncomingRemoteState(sJson.data);
+              lastSnapshotReceivedAt = Date.now();
+              lastSuccessfulPullTime = Date.now();
+            }
           }
         }
       } catch {}
@@ -2742,148 +2760,204 @@ if (typeof window !== "undefined") {
     console.warn("Realtime Supabase subscriber notice:", err);
   }
 
-  if (typeof window !== "undefined" && "EventSource" in window) {
-    let sse: EventSource | null = null;
-    let sseRetryTimer: any = null;
-    let sseErrorCount = 0;
+  if (typeof window !== "undefined" && typeof fetch === "function") {
+    let sseAbortController: AbortController | null = null;
+    let sseConnecting = false;
+    let sseActive = false;
 
-    const connectSse = () => {
-      if (!isLocalServerHubAvailable) return;
+    const handleSseMessage = (rawData: string) => {
       try {
-        if (sse) {
-          try { sse.close(); } catch {}
-          sse = null;
-        }
-        sse = new EventSource("/api/sync/events");
-        sse.onopen = () => {
-          sseErrorCount = 0;
-        };
-        sse.onmessage = (event) => {
-          sseErrorCount = 0;
-          try {
-            const payload = JSON.parse(event.data);
-            if (payload?.type === "live_scan" && payload?.barcode) {
-              // Instant atomic live scan event from another scanning station
-              const current = loadLocalData();
-              const bc = String(payload.barcode).trim();
-              const st = payload.status === "تأخير" ? "تأخير" : payload.status === "غائب" || payload.status === "غياب" ? "غائب" : "حضور";
-              const todayKey = getTodayKey();
-              const scanTime = payload.timeIso || new Date().toISOString();
+        const payload = JSON.parse(rawData);
+        if (payload?.type === "live_scan" && payload?.barcode) {
+          if (payload.sourceDeviceId && payload.sourceDeviceId === CLIENT_ID) return;
+          // Instant atomic live scan event from another scanning station
+          const current = loadLocalData();
+          const bc = String(payload.barcode).trim();
+          const st = payload.status === "تأخير" ? "تأخير" : payload.status === "غائب" || payload.status === "غياب" ? "غائب" : "حضور";
+          const todayKey = getTodayKey();
+          const scanTime = payload.timeIso || new Date().toISOString();
 
-              const updatedAtt = { ...(current.attendanceToday || {}), [bc]: st };
-              const updatedHistory = {
-                ...(current.attendanceHistory || {}),
-                [todayKey]: {
-                  ...((current.attendanceHistory || {})[todayKey] || {}),
-                  [bc]: st,
-                },
+          const updatedAtt = { ...(current.attendanceToday || {}), [bc]: st };
+          const updatedHistory = {
+            ...(current.attendanceHistory || {}),
+            [todayKey]: {
+              ...((current.attendanceHistory || {})[todayKey] || {}),
+              [bc]: st,
+            },
+          };
+          const updatedTimes = { ...(current.scanLogTimes || {}), [bc]: scanTime };
+          const updatedOrder = Array.isArray(current.scanLogOrder)
+            ? [bc, ...current.scanLogOrder.filter((b) => b !== bc)]
+            : [bc];
+          const nextCleared = { ...(current.clearedScanBarcodes || {}) };
+          if (nextCleared[bc]) delete nextCleared[bc];
+
+          const updatedStudents = (current.students || []).map((s) => {
+            if (String(s.barcode).trim() === bc) {
+              const totals = computeStudentAttendanceTotals(bc, updatedHistory);
+              return {
+                ...s,
+                totalAttendanceDays: totals.totalAttended,
+                totalAbsentDays: totals.absent,
               };
-              const updatedTimes = { ...(current.scanLogTimes || {}), [bc]: scanTime };
-              const updatedOrder = Array.isArray(current.scanLogOrder)
-                ? [bc, ...current.scanLogOrder.filter((b) => b !== bc)]
-                : [bc];
-
-              const updatedStudents = (current.students || []).map((s) => {
-                if (String(s.barcode).trim() === bc) {
-                  const totals = computeStudentAttendanceTotals(bc, updatedHistory);
-                  return {
-                    ...s,
-                    totalAttendanceDays: totals.totalAttended,
-                    totalAbsentDays: totals.absent,
-                  };
-                }
-                return s;
-              });
-
-              const updated: SystemData = {
-                ...current,
-                students: updatedStudents,
-                attendanceToday: updatedAtt,
-                attendanceTodayDate: todayKey,
-                attendanceHistory: updatedHistory,
-                scanLogTimes: updatedTimes,
-                scanLogOrder: updatedOrder,
-                scanLogUpdatedAt: Date.now(),
-                updatedAt: Date.now(),
-              };
-              saveToLocalStorage(updated, false);
-              notifySyncStatusChange();
-              notifyCloudDataListeners(updated);
-              if (typeof window !== "undefined") {
-                window.dispatchEvent(new CustomEvent("center-data-updated", { detail: updated }));
-              }
-            } else if (payload?.type === "state_update" && payload?.sourceDeviceId !== CLIENT_ID && payload?.data) {
-              applyIncomingRemoteState(payload.data);
-            } else if (payload?.type === "device_entry_notification" && payload?.barcode) {
-              // Device recorded entry at gate - instant lightweight update without downloading entire payload
-              const current = loadLocalData();
-              const bc = String(payload.barcode).trim();
-              if (bc && current.attendanceToday?.[bc] !== "حضور") {
-                const updatedAtt = { ...(current.attendanceToday || {}), [bc]: "حضور" };
-                const updatedTimes = { ...(current.scanLogTimes || {}), [bc]: payload.timeIso || new Date().toISOString() };
-                const updatedOrder = Array.isArray(current.scanLogOrder)
-                  ? [bc, ...current.scanLogOrder.filter((b) => b !== bc)]
-                  : [bc];
-                const updated: SystemData = {
-                  ...current,
-                  attendanceToday: updatedAtt,
-                  scanLogTimes: updatedTimes,
-                  scanLogOrder: updatedOrder,
-                  scanLogUpdatedAt: Date.now(),
-                };
-                saveToLocalStorage(updated, false);
-                notifySyncStatusChange();
-                notifyCloudDataListeners(updated);
-                if (typeof window !== "undefined") {
-                  window.dispatchEvent(new CustomEvent("center-data-updated", { detail: updated }));
-                }
-              }
-            } else if (payload?.type === "record_deleted" && payload?.barcode) {
-              const current = loadLocalData();
-              const bc = String(payload.barcode).trim();
-              if (payload.recordType === "student") {
-                const nextStudents = (current.students || []).filter((s) => String(s.barcode).trim() !== bc);
-                saveStudentsData(nextStudents, bc);
-              } else if (payload.recordType === "payment" && payload.monthKey) {
-                const updatedPay = { ...(current.payments || {}) };
-                if (updatedPay[payload.monthKey] && updatedPay[payload.monthKey][bc]) {
-                  const m = { ...updatedPay[payload.monthKey] };
-                  delete m[bc];
-                  updatedPay[payload.monthKey] = m;
-                  savePaymentsData(updatedPay, `${payload.monthKey}_${bc}`);
-                }
-              } else if (payload.recordType === "attendance") {
-                const dKey = payload.dateKey || getTodayKey();
-                saveAttendanceDeletedKey(bc, dKey);
-              }
-              if (typeof window !== "undefined") {
-                window.dispatchEvent(new CustomEvent("realtime-record-deleted", { detail: payload }));
-              }
             }
-          } catch {}
-        };
-        sse.onerror = () => {
-          isLocalServerHubAvailable = false;
-          if (sse) {
-            try { sse.close(); } catch {}
-            sse = null;
+            return s;
+          });
+
+          const updated: SystemData = {
+            ...current,
+            students: updatedStudents,
+            attendanceToday: updatedAtt,
+            attendanceTodayDate: todayKey,
+            attendanceHistory: updatedHistory,
+            scanLogTimes: updatedTimes,
+            scanLogOrder: updatedOrder,
+            clearedScanBarcodes: nextCleared,
+            scanLogUpdatedAt: Date.now(),
+            updatedAt: Date.now(),
+          };
+          saveToLocalStorage(updated, false);
+          notifySyncStatusChange();
+          notifyCloudDataListeners(updated);
+          if (typeof window !== "undefined") {
+            window.dispatchEvent(new CustomEvent("center-data-updated", { detail: updated }));
           }
-          if (sseRetryTimer) {
-            clearTimeout(sseRetryTimer);
-            sseRetryTimer = null;
+        } else if (payload?.type === "state_update" && payload?.sourceDeviceId !== CLIENT_ID && payload?.data) {
+          applyIncomingRemoteState(payload.data);
+        } else if (payload?.type === "device_entry_notification" && payload?.barcode) {
+          // Device recorded entry at gate - instant lightweight update without downloading entire payload
+          const current = loadLocalData();
+          const bc = String(payload.barcode).trim();
+          if (bc && current.attendanceToday?.[bc] !== "حضور") {
+            const updatedAtt = { ...(current.attendanceToday || {}), [bc]: "حضور" };
+            const updatedTimes = { ...(current.scanLogTimes || {}), [bc]: payload.timeIso || new Date().toISOString() };
+            const updatedOrder = Array.isArray(current.scanLogOrder)
+              ? [bc, ...current.scanLogOrder.filter((b) => b !== bc)]
+              : [bc];
+            const updated: SystemData = {
+              ...current,
+              attendanceToday: updatedAtt,
+              scanLogTimes: updatedTimes,
+              scanLogOrder: updatedOrder,
+              scanLogUpdatedAt: Date.now(),
+            };
+            saveToLocalStorage(updated, false);
+            notifySyncStatusChange();
+            notifyCloudDataListeners(updated);
+            if (typeof window !== "undefined") {
+              window.dispatchEvent(new CustomEvent("center-data-updated", { detail: updated }));
+            }
           }
-        };
+        } else if (payload?.type === "record_deleted" && payload?.barcode) {
+          const current = loadLocalData();
+          const bc = String(payload.barcode).trim();
+          if (payload.recordType === "student") {
+            const nextStudents = (current.students || []).filter((s) => String(s.barcode).trim() !== bc);
+            saveStudentsData(nextStudents, bc);
+          } else if (payload.recordType === "payment" && payload.monthKey) {
+            const updatedPay = { ...(current.payments || {}) };
+            if (updatedPay[payload.monthKey] && updatedPay[payload.monthKey][bc]) {
+              const m = { ...updatedPay[payload.monthKey] };
+              delete m[bc];
+              updatedPay[payload.monthKey] = m;
+              savePaymentsData(updatedPay, `${payload.monthKey}_${bc}`);
+            }
+          } else if (payload.recordType === "attendance") {
+            const dKey = payload.dateKey || getTodayKey();
+            saveAttendanceDeletedKey(bc, dKey);
+          }
+          if (typeof window !== "undefined") {
+            window.dispatchEvent(new CustomEvent("realtime-record-deleted", { detail: payload }));
+          }
+        }
+      } catch {}
+    };
+
+    const disconnectSse = () => {
+      if (sseAbortController) {
+        try { sseAbortController.abort(); } catch {}
+        sseAbortController = null;
+      }
+      sseConnecting = false;
+      sseActive = false;
+    };
+
+    const connectSse = async () => {
+      if (!isLocalServerHubAvailable || sseConnecting || sseActive) return;
+      const headers = await getSyncAuthHeaders({ Accept: "text/event-stream" });
+      if (!headers.Authorization) return; // Wait until user signs in
+
+      sseConnecting = true;
+      const controller = new AbortController();
+      sseAbortController = controller;
+
+      try {
+        const res = await fetch("/api/sync/events", {
+          method: "GET",
+          headers,
+          cache: "no-store",
+          signal: controller.signal,
+        });
+
+        if (!res.ok || !res.body) {
+          if (res.status === 404 || res.status === 405) {
+            isLocalServerHubAvailable = false;
+          }
+          disconnectSse();
+          return;
+        }
+
+        sseConnecting = false;
+        sseActive = true;
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split(/\r?\n/);
+          buffer = lines.pop() || "";
+          for (const line of lines) {
+            if (line.startsWith("data:")) {
+              const dataStr = line.slice(5).trim();
+              if (dataStr) handleSseMessage(dataStr);
+            }
+          }
+        }
       } catch {
-        isLocalServerHubAvailable = false;
+        // Aborted or network disconnected; allow reconnection on next auth/online/focus event
+      } finally {
+        if (sseAbortController === controller) {
+          disconnectSse();
+        }
       }
     };
 
     // Only attempt SSE connection if an active server hub was verified via probe
     probeServerHubAvailability().then((available) => {
       if (available) {
-        connectSse();
+        connectSse().catch(() => {});
       }
     }).catch(() => {});
+
+    // Reconnect authenticated SSE & pull latest hub state whenever a staff session signs in
+    onAuthStateChange((_event, session) => {
+      if (session?.access_token) {
+        if (isLocalServerHubAvailable) {
+          connectSse().catch(() => {});
+        } else {
+          probeServerHubAvailability().then((available) => {
+            if (available) connectSse().catch(() => {});
+          }).catch(() => {});
+        }
+        pullLatestCloudDataImmediately(true).catch(() => {});
+      } else {
+        disconnectSse();
+      }
+    });
   }
 }
 
@@ -3097,11 +3171,11 @@ export function saveAttendanceAndStudentsBatch(
       debounceSyncTimer = null;
     }
 
-    // 4. Group session idle safeguard: if inactive for 90 seconds, flush the entire group as a single write
+    // 4. Group session idle safeguard: if inactive for 15 seconds, flush the entire group as a single write
     debounceSyncTimer = setTimeout(() => {
       debounceSyncTimer = null;
       flushPendingSyncToCloud().catch(() => {});
-    }, 90000);
+    }, 15000);
   } else {
     syncDataToCloud(updated, immediateSync);
   }
