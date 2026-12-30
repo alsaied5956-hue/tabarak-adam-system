@@ -558,6 +558,53 @@ export function getDefaultGroupDaysForDate(d = new Date()): "سبت - إثنين
 }
 
 /**
+ * Normalizes Arabic group days strings for safe comparison across hamza, spacing,
+ * separator, and common Excel/colloquial spelling variations without merging distinct groups.
+ */
+export function normalizeGroupDaysKey(days?: string): string {
+  if (!days) return "";
+  const cleaned = String(days)
+    .replace(/[\u064B-\u065F\u0670\u200E\u200F\u202A-\u202E]/g, "")
+    .replace(/[أإآ]/g, "ا")
+    .replace(/\s*[-–—،,\/|]\s*/g, "-")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  const tokens = cleaned
+    .split(/[- ]+/)
+    .map((raw) => {
+      let t = raw.trim();
+      if (!t) return "";
+      // Strip leading Arabic conjunction "و" on day words only when attached
+      if (t.length > 3 && t.startsWith("و")) {
+        const rest = t.slice(1);
+        if (/^(ال)?(سبت|احد|حد|اثنين|اتنين|ثلاثاء|تلات|اربعاء|اربع|خميس|جمعه|جمعة)$/.test(rest)) {
+          t = rest;
+        }
+      }
+      if (t.startsWith("ال") && t.length > 3) {
+        t = t.slice(2);
+      }
+      if (t === "حد") return "احد";
+      if (t === "اتنين") return "اثنين";
+      if (t === "تلات" || t === "تلاتاء" || t === "ثلاثا") return "ثلاثاء";
+      if (t === "اربع" || t === "اربعا") return "اربعاء";
+      if (t === "جمعة") return "جمعه";
+      return t;
+    })
+    .filter(Boolean);
+
+  return tokens.join("-");
+}
+
+export function isSameGroupDays(a?: string, b?: string): boolean {
+  const na = normalizeGroupDaysKey(a);
+  const nb = normalizeGroupDaysKey(b);
+  if (!na || !nb) return false;
+  return na === nb;
+}
+
+/**
  * Calculates the paired alternate session date for reciprocal compensation.
  * Saturday (6) <-> Sunday (0)
  * Monday (1) <-> Tuesday (2)

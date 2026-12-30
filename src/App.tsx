@@ -53,6 +53,7 @@ import {
   getPairedAlternateDateKey,
   checkStudentCompensationForDate,
   computeStudentAttendanceTotals,
+  isSameGroupDays,
 } from "./utils/helpers";
 import {
   subscribeToGroupFinished,
@@ -334,6 +335,7 @@ export default function App() {
       setAttendanceHistory(data.attendanceHistory || {});
       setScanLogOrder(data.scanLogOrder || []);
       setScanLogTimes(data.scanLogTimes || {});
+      clearedScanBarcodesRef.current = { ...(data.clearedScanBarcodes || {}) };
       setPayments(data.payments || {});
       setGroupPrices(data.groupPrices || ({} as Record<GradeName, number>));
       setPlatformMessages(data.platformMessages || []);
@@ -516,9 +518,30 @@ export default function App() {
               return merged;
             });
           }
+          if (cloudData.clearedScanBarcodes && typeof cloudData.clearedScanBarcodes === "object") {
+            const mergedCleared = { ...clearedScanBarcodesRef.current };
+            for (const [b, ts] of Object.entries(cloudData.clearedScanBarcodes)) {
+              const cleanB = String(b).trim();
+              const tsNum = typeof ts === "number" ? ts : Number(ts) || 0;
+              if (cleanB && tsNum > 0) {
+                mergedCleared[cleanB] = Math.max(mergedCleared[cleanB] || 0, tsNum);
+              }
+            }
+            clearedScanBarcodesRef.current = mergedCleared;
+          }
           if (Array.isArray(cloudData.scanLogOrder)) {
+            const timesForFilter = { ...(cloudData.scanLogTimes || {}), ...(scanLogTimesRef.current || {}) };
+            const clearedMap = clearedScanBarcodesRef.current;
             setScanLogOrder((prev) => {
-              const combined = Array.from(new Set([...cloudData.scanLogOrder!, ...prev]));
+              const combined = Array.from(new Set([...cloudData.scanLogOrder!, ...prev])).filter((b) => {
+                const cleanB = String(b).trim();
+                const clearedAt = clearedMap[cleanB];
+                if (!clearedAt) return true;
+                const tIso = timesForFilter[cleanB];
+                const tMs = tIso ? new Date(tIso).getTime() : 0;
+                if (!tMs || isNaN(tMs)) return false;
+                return tMs > clearedAt;
+              });
               scanLogOrderRef.current = combined;
               return combined;
             });
@@ -608,9 +631,30 @@ export default function App() {
             return merged;
           });
         }
+        if (d.clearedScanBarcodes && typeof d.clearedScanBarcodes === "object") {
+          const mergedCleared = { ...clearedScanBarcodesRef.current };
+          for (const [b, ts] of Object.entries(d.clearedScanBarcodes)) {
+            const cleanB = String(b).trim();
+            const tsNum = typeof ts === "number" ? ts : Number(ts) || 0;
+            if (cleanB && tsNum > 0) {
+              mergedCleared[cleanB] = Math.max(mergedCleared[cleanB] || 0, tsNum);
+            }
+          }
+          clearedScanBarcodesRef.current = mergedCleared;
+        }
         if (Array.isArray(d.scanLogOrder)) {
+          const timesForFilter = { ...(d.scanLogTimes || {}), ...(scanLogTimesRef.current || {}) };
+          const clearedMap = clearedScanBarcodesRef.current;
           setScanLogOrder((prev) => {
-            const combined = Array.from(new Set([...d.scanLogOrder, ...prev]));
+            const combined = Array.from(new Set([...d.scanLogOrder, ...prev])).filter((b) => {
+              const cleanB = String(b).trim();
+              const clearedAt = clearedMap[cleanB];
+              if (!clearedAt) return true;
+              const tIso = timesForFilter[cleanB];
+              const tMs = tIso ? new Date(tIso).getTime() : 0;
+              if (!tMs || isNaN(tMs)) return false;
+              return tMs > clearedAt;
+            });
             scanLogOrderRef.current = combined;
             return combined;
           });
@@ -670,6 +714,7 @@ export default function App() {
   scanLogOrderRef.current = scanLogOrder;
   const scanLogTimesRef = useRef(scanLogTimes);
   scanLogTimesRef.current = scanLogTimes;
+  const clearedScanBarcodesRef = useRef<Record<string, number>>(loadInitialData().clearedScanBarcodes || {});
   const paymentsRef = useRef(payments);
   paymentsRef.current = payments;
 
@@ -694,6 +739,7 @@ export default function App() {
     scanLogOrderRef,
     setScanLogTimes,
     scanLogTimesRef,
+    clearedScanBarcodesRef,
     setPayments,
     paymentsRef,
     setGroupPrices,
@@ -1113,6 +1159,11 @@ export default function App() {
         ) || student;
 
       // 2. Optimistic UI Update: Immediately update state in 0ms (zero input lag)
+      if (clearedScanBarcodesRef.current[cleanBarcode]) {
+        const nextCleared = { ...clearedScanBarcodesRef.current };
+        delete nextCleared[cleanBarcode];
+        clearedScanBarcodesRef.current = nextCleared;
+      }
       if (!scanLogOrderRef.current.includes(cleanBarcode)) {
         scanLogOrderRef.current = [cleanBarcode, ...scanLogOrderRef.current];
       }
@@ -1182,7 +1233,8 @@ export default function App() {
         scanLogTimesRef.current,
         updatedStudents,
         false,
-        true
+        true,
+        clearedScanBarcodesRef.current
       );
 
       // ⚡ Atomic High-Speed Broadcast to Server Hub (< 2ms) (if local server active)
@@ -1276,7 +1328,7 @@ export default function App() {
     }, 0);
 
     const groupStudents = (appStudentsRef.current || students).filter(
-      (s) => s.groupGrade === grade && s.groupDays === days
+      (s) => s.groupGrade === grade && isSameGroupDays(s.groupDays, days)
     );
 
     const absentBarcodesList = (absentList || []).map((a) => String(a.student.barcode).trim());
@@ -1292,28 +1344,29 @@ export default function App() {
       const b = String(student.barcode).trim();
       const priorStatus = attendanceTodayRef.current[b] || attendanceToday[b];
 
-      // حماية طالب التعويض: التحقق إن كان الطالب قد عوض الحصة بالحضور في اليوم البديل (مثلاً السبت بدلاً من الأحد)
-      const compCheck = checkStudentCompensationForDate(
-        student,
-        todayKey,
-        attendanceHistoryRef.current,
-        attendanceTodayRef.current
-      );
-
-      if (compCheck.hasCompensated) {
-        // الطالب حضر تعويض في اليوم البديل -> لا يسجل غائب بل يسجل "عوض الحصة"
-        updatedToday[b] = "عوض الحصة";
-        absentBarcodes.delete(b);
-      } else if (absentBarcodes.has(b)) {
+      if (absentBarcodes.has(b)) {
         if (priorStatus === "حضور" || priorStatus === "تأخير" || priorStatus === "عوض الحصة" || priorStatus === "معوض") {
           updatedToday[b] = priorStatus;
         } else {
-          updatedToday[b] = "غائب";
+          // حماية طالب التعويض: نطبق فحص التعويض فقط إذا لم يحضر الطالب فعلياً في يوم مجموعته اليوم
+          const compCheck = checkStudentCompensationForDate(
+            student,
+            todayKey,
+            attendanceHistoryRef.current,
+            attendanceTodayRef.current
+          );
+          if (compCheck.hasCompensated) {
+            updatedToday[b] = "عوض الحصة";
+            absentBarcodes.delete(b);
+          } else {
+            updatedToday[b] = "غائب";
+          }
         }
       } else if (lateBarcodes.has(b)) {
         updatedToday[b] = "تأخير";
       } else {
-        updatedToday[b] = priorStatus === "تأخير" ? "تأخير" : (priorStatus === "عوض الحصة" || priorStatus === "معوض" ? "عوض الحصة" : "حضور");
+        // الطالب حضر فعلياً في يوم مجموعته الأساسي -> يسجل حضور/تأخير ولا يتحول إلى عوض الحصة
+        updatedToday[b] = priorStatus === "تأخير" ? "تأخير" : "حضور";
       }
     });
 
@@ -1371,18 +1424,34 @@ export default function App() {
       return s;
     });
 
+    const prevClearedScans = clearedScanBarcodesRef.current;
+    const clearedAtMs = Date.now();
+    const updatedClearedScans: Record<string, number> = { ...prevClearedScans };
+    groupBarcodes.forEach((b) => {
+      updatedClearedScans[b] = clearedAtMs;
+    });
+
     // Apply state locally in 0ms (Instant Optimistic UI update)
     attendanceTodayRef.current = updatedToday;
     attendanceHistoryRef.current = updatedHistory;
     appStudentsRef.current = updatedStudents;
     scanLogOrderRef.current = clearedScanOrder;
+    clearedScanBarcodesRef.current = updatedClearedScans;
 
     setAttendanceToday(updatedToday);
     setAttendanceHistory(updatedHistory);
     setStudents(updatedStudents);
     setScanLogOrder(clearedScanOrder);
 
-    saveAttendanceAndStudentsBatch(updatedToday, clearedScanOrder, prevScanTimes, updatedStudents, true);
+    saveAttendanceAndStudentsBatch(
+      updatedToday,
+      clearedScanOrder,
+      prevScanTimes,
+      updatedStudents,
+      true,
+      false,
+      updatedClearedScans
+    );
 
     try {
       // ⚡ Single Parallel Bulk Database Insertion: save all records in one Supabase call
@@ -1424,13 +1493,14 @@ export default function App() {
       attendanceHistoryRef.current = prevHistory;
       appStudentsRef.current = prevStudents;
       scanLogOrderRef.current = prevScanOrder;
+      clearedScanBarcodesRef.current = prevClearedScans;
 
       setAttendanceToday(prevToday);
       setAttendanceHistory(prevHistory);
       setStudents(prevStudents);
       setScanLogOrder(prevScanOrder);
 
-      saveAttendanceAndStudentsBatch(prevToday, prevScanOrder, prevScanTimes, prevStudents, false);
+      saveAttendanceAndStudentsBatch(prevToday, prevScanOrder, prevScanTimes, prevStudents, false, false, prevClearedScans);
       throw err;
     }
   }, [attendanceToday, attendanceHistory, scanLogOrder, scanLogTimes, students, currentUser]);

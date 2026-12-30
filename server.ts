@@ -919,15 +919,36 @@ async function startServer() {
         }
       }
 
-      // Merge scanLogOrder union without losing any student
-      const existingOrder = Array.isArray(cachedServerState.scanLogOrder) ? cachedServerState.scanLogOrder : [];
-      const incomingOrder = Array.isArray(data.scanLogOrder) ? data.scanLogOrder : [];
-      const combinedOrder = Array.from(new Set([...incomingOrder, ...existingOrder]));
-
       const combinedScanTimes = {
         ...(cachedServerState.scanLogTimes || {}),
         ...(data.scanLogTimes || {}),
       };
+
+      // Merge clearedScanBarcodes (max timestamp wins) so cleared/finished sessions stay cleared
+      const mergedClearedScans: Record<string, number> = {};
+      for (const src of [cachedServerState.clearedScanBarcodes, data.clearedScanBarcodes]) {
+        if (!src || typeof src !== "object") continue;
+        for (const [b, ts] of Object.entries(src)) {
+          const cleanB = String(b).trim();
+          const tsNum = typeof ts === "number" ? ts : Number(ts) || 0;
+          if (cleanB && tsNum > 0) {
+            mergedClearedScans[cleanB] = Math.max(mergedClearedScans[cleanB] || 0, tsNum);
+          }
+        }
+      }
+
+      // Merge scanLogOrder union while excluding barcodes already cleared/finished at or after their scan time
+      const existingOrder = Array.isArray(cachedServerState.scanLogOrder) ? cachedServerState.scanLogOrder : [];
+      const incomingOrder = Array.isArray(data.scanLogOrder) ? data.scanLogOrder : [];
+      const combinedOrder = Array.from(new Set([...incomingOrder, ...existingOrder])).filter((barcode) => {
+        const cleanB = String(barcode).trim();
+        const clearedAt = mergedClearedScans[cleanB];
+        if (!clearedAt) return true;
+        const tIso = combinedScanTimes[cleanB];
+        const tMs = tIso ? new Date(tIso).getTime() : 0;
+        if (!tMs || isNaN(tMs)) return false;
+        return tMs > clearedAt;
+      });
 
       // 2. Merge attendanceHistory deeply across all historical dates
       const mergedHistory: Record<string, Record<string, string>> = {
@@ -996,6 +1017,7 @@ async function startServer() {
         attendanceHistory: mergedHistory,
         scanLogOrder: combinedOrder,
         scanLogTimes: combinedScanTimes,
+        clearedScanBarcodes: mergedClearedScans,
       };
     }
 

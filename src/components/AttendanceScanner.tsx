@@ -13,6 +13,7 @@ import {
   evaluateAttendanceStatus,
   isStudentPaid,
   getDefaultGroupDaysForDate,
+  isSameGroupDays,
   getPairedAlternateDateKey,
   getStudentPreviousSessionStatus,
   checkStudentCompensationForDate,
@@ -1025,7 +1026,7 @@ export const AttendanceScanner: React.FC<AttendanceScannerProps> = ({
     }
     speakArabicGreeting(student.name, voiceEnabledRef.current);
 
-    const isCrossDay = student.groupDays !== targetDays;
+    const isCrossDay = !isSameGroupDays(student.groupDays, targetDays);
     const historyMap = attendanceHistoryRef.current || {};
     const prevStatusInfo = getStudentPreviousSessionStatus(student, historyMap, getTodayKey());
 
@@ -1282,7 +1283,7 @@ export const AttendanceScanner: React.FC<AttendanceScannerProps> = ({
   // Handler: Finish and Send Group Attendance - Prepares absence list & opens Confirmation Modal
   const handleFinishGroupClick = useCallback(() => {
     const groupStudents = (students || []).filter(
-      (s) => s.groupGrade === selectedGrade && s.groupDays === selectedDays
+      (s) => s.groupGrade === selectedGrade && isSameGroupDays(s.groupDays, selectedDays)
     );
 
     if (groupStudents.length === 0) {
@@ -1379,10 +1380,10 @@ export const AttendanceScanner: React.FC<AttendanceScannerProps> = ({
       const bCode = String(barcode).trim();
       const st = (students || []).find((s) => String(s.barcode).trim() === bCode);
       if (!st) return;
-      if (st.groupGrade === selectedGrade && st.groupDays !== selectedDays) {
+      if (st.groupGrade === selectedGrade && !isSameGroupDays(st.groupDays, selectedDays)) {
         // STRICT CHECK: Ensure this student was actually scanned for THIS active session
         const sessionInfo = scannedSessionMapRef.current[bCode];
-        if (sessionInfo && (sessionInfo.grade !== selectedGrade || sessionInfo.days !== selectedDays)) {
+        if (sessionInfo && (sessionInfo.grade !== selectedGrade || !isSameGroupDays(sessionInfo.days, selectedDays))) {
           return; // Student was scanned for another session, do NOT include as compensation here!
         }
 
@@ -1563,14 +1564,14 @@ export const AttendanceScanner: React.FC<AttendanceScannerProps> = ({
   // Real-time group counts for active group
   const currentGroupStudents = useMemo(() => {
     return (students || []).filter(
-      (s) => s.groupGrade === selectedGrade && s.groupDays === selectedDays
+      (s) => s.groupGrade === selectedGrade && isSameGroupDays(s.groupDays, selectedDays)
     );
   }, [students, selectedGrade, selectedDays]);
 
   // Students of the SAME grade but OTHER days (available for makeup attendance)
   const otherDaysSameGradeStudents = useMemo(() => {
     return (students || []).filter(
-      (s) => s.groupGrade === selectedGrade && s.groupDays !== selectedDays
+      (s) => s.groupGrade === selectedGrade && !isSameGroupDays(s.groupDays, selectedDays)
     );
   }, [students, selectedGrade, selectedDays]);
 
@@ -1603,7 +1604,7 @@ export const AttendanceScanner: React.FC<AttendanceScannerProps> = ({
   const makeupScannedStudents = useMemo(() => {
     return (scannerQueue || [])
       .map((b) => studentMap.get(String(b).trim()))
-      .filter((s): s is Student => !!s && s.groupGrade === selectedGrade && s.groupDays !== selectedDays);
+      .filter((s): s is Student => !!s && s.groupGrade === selectedGrade && !isSameGroupDays(s.groupDays, selectedDays));
   }, [scannerQueue, studentMap, selectedGrade, selectedDays]);
 
   const currentGroupUnscannedCount = Math.max(0, totalGroupCount - currentGroupScanned.length);
@@ -1633,11 +1634,11 @@ export const AttendanceScanner: React.FC<AttendanceScannerProps> = ({
       if (!s || s.groupGrade !== selectedGrade) return false;
 
       // Direct match with active group days
-      if (s.groupDays === selectedDays) return true;
+      if (isSameGroupDays(s.groupDays, selectedDays)) return true;
 
       // Other days (compensation): strictly only if scanned for THIS specific session
       const sessionInfo = scannedSessionMap[cleanB];
-      if (sessionInfo && sessionInfo.grade === selectedGrade && sessionInfo.days === selectedDays) {
+      if (sessionInfo && sessionInfo.grade === selectedGrade && isSameGroupDays(sessionInfo.days, selectedDays)) {
         return true;
       }
       return false;
@@ -2133,7 +2134,7 @@ export const AttendanceScanner: React.FC<AttendanceScannerProps> = ({
                           🚫 <strong>غير مسموح:</strong> الطالب مقيد في [<strong>{selectedManualStudent.groupGrade}</strong>] بينما الحصة الحالية لـ [<strong>{selectedGrade}</strong>]. التحضير التعويضي مسموح فقط لطلاب نفس الصف الدراسي!
                         </span>
                       </div>
-                    ) : selectedManualStudent.groupDays !== selectedDays ? (
+                    ) : !isSameGroupDays(selectedManualStudent.groupDays, selectedDays) ? (
                       <div className="p-3 bg-amber-500/15 border border-amber-500/40 rounded-xl text-amber-300 text-xs flex items-center gap-2">
                         <RefreshCw className="w-4 h-4 shrink-0 text-amber-400" />
                         <span>
@@ -2157,7 +2158,7 @@ export const AttendanceScanner: React.FC<AttendanceScannerProps> = ({
                         >
                           <CheckCircle2 className="w-4 h-4" />
                           <span>
-                            {selectedManualStudent.groupDays !== selectedDays
+                            {!isSameGroupDays(selectedManualStudent.groupDays, selectedDays)
                               ? "تسجيل حضور تعويضي (حضور)"
                               : "تسجيل (حضور)"}
                           </span>
@@ -2169,7 +2170,7 @@ export const AttendanceScanner: React.FC<AttendanceScannerProps> = ({
                         >
                           <Clock className="w-4 h-4" />
                           <span>
-                            {selectedManualStudent.groupDays !== selectedDays
+                            {!isSameGroupDays(selectedManualStudent.groupDays, selectedDays)
                               ? "تسجيل حضور تعويضي (تأخير)"
                               : "تسجيل (تأخير)"}
                           </span>
@@ -2343,14 +2344,14 @@ export const AttendanceScanner: React.FC<AttendanceScannerProps> = ({
                         className={`text-xs px-3 py-1 rounded-full font-bold border ${
                           scanAlert.status === "تأخير"
                             ? "bg-amber-500/20 text-amber-300 border-amber-500/40"
-                            : scanAlert.student.groupDays !== selectedDays
+                            : !isSameGroupDays(scanAlert.student.groupDays, selectedDays)
                             ? "bg-cyan-500/20 text-cyan-300 border-cyan-500/50 font-extrabold"
                             : "bg-emerald-500/20 text-emerald-300 border-emerald-500/40"
                         }`}
                       >
                         {scanAlert.status === "تأخير"
                           ? "🟡 متأخر اليوم"
-                          : scanAlert.student.groupDays !== selectedDays
+                          : !isSameGroupDays(scanAlert.student.groupDays, selectedDays)
                           ? "🔵 حضور تعويضي"
                           : "🟢 حاضر في الموعد"}
                       </span>
@@ -2574,7 +2575,7 @@ export const AttendanceScanner: React.FC<AttendanceScannerProps> = ({
                       })
                     : "--:--";
 
-                  const isCrossDayMakeup = student.groupDays !== selectedDays;
+                  const isCrossDayMakeup = !isSameGroupDays(student.groupDays, selectedDays);
                   const prevClassStatus = getStudentPreviousSessionStatus(
                     student,
                     attendanceHistory || attendanceHistoryRef.current || {},

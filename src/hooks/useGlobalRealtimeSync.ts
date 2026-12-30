@@ -36,6 +36,7 @@ export interface GlobalRealtimeSyncProps {
   scanLogOrderRef: MutableRefObject<string[]>;
   setScanLogTimes: Dispatch<SetStateAction<Record<string, string>>>;
   scanLogTimesRef: MutableRefObject<Record<string, string>>;
+  clearedScanBarcodesRef?: MutableRefObject<Record<string, number>>;
   setPayments: Dispatch<SetStateAction<Record<string, Record<string, PaymentRecord>>>>;
   paymentsRef: MutableRefObject<Record<string, Record<string, PaymentRecord>>>;
   setGroupPrices: Dispatch<SetStateAction<Record<GradeName, number>>>;
@@ -61,6 +62,7 @@ export function useGlobalRealtimeSync({
   scanLogOrderRef,
   setScanLogTimes,
   scanLogTimesRef,
+  clearedScanBarcodesRef,
   setPayments,
   paymentsRef,
   setGroupPrices,
@@ -308,11 +310,19 @@ export function useGlobalRealtimeSync({
             });
 
             if (normalizedStatus === "حضور" || normalizedStatus === "تأخير") {
-              setScanLogOrder((prev) => (prev.includes(barcode) ? prev : [barcode, ...prev]));
-              setScanLogTimes((prev) => ({
-                ...prev,
-                [barcode]: newRow.time_recorded || new Date().toISOString(),
-              }));
+              const isOwnDeviceEcho = Boolean(newRow.device_id && newRow.device_id === clientDeviceId);
+              const recordedIso = newRow.time_recorded || new Date().toISOString();
+              const recordedMs = new Date(recordedIso).getTime();
+              const clearedAt = clearedScanBarcodesRef?.current?.[barcode] || 0;
+              const isClearedEcho = Boolean(clearedAt && (!recordedMs || isNaN(recordedMs) || recordedMs <= clearedAt + 15000));
+
+              if (!isOwnDeviceEcho && !isClearedEcho) {
+                setScanLogOrder((prev) => (prev.includes(barcode) ? prev : [barcode, ...prev]));
+                setScanLogTimes((prev) => ({
+                  ...prev,
+                  [barcode]: recordedIso,
+                }));
+              }
             }
           }
 

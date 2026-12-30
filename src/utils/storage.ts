@@ -75,6 +75,7 @@ export interface SystemData {
   deletedAttendanceKeys?: string[]; // Track deleted attendance keys (dateKey_barcode) to prevent zombie resurrects
   attendanceWipedAt?: number; // Master wipe epoch for multi-device sync
   scanLogUpdatedAt?: number; // Exact timestamp when scanLog was modified
+  clearedScanBarcodes?: Record<string, number>; // Map barcode -> epoch ms when cleared from scanner queue
   updatedAt?: number; // Epoch timestamp in ms for conflict resolution
 }
 
@@ -441,8 +442,19 @@ export function loadLocalData(): SystemData {
     const todayKey = getTodayKey();
     let initialScanOrder: string[] = Array.isArray(parsed.scanLogOrder) ? parsed.scanLogOrder : [];
     let initialScanTimes: Record<string, string> = parsed.scanLogTimes || {};
+    const startOfTodayMs = new Date(`${todayKey}T00:00:00`).getTime();
+    const initialClearedScans: Record<string, number> = {};
+    if (parsed.clearedScanBarcodes && typeof parsed.clearedScanBarcodes === "object") {
+      for (const [b, ts] of Object.entries(parsed.clearedScanBarcodes)) {
+        const cleanB = String(b).trim();
+        const tsNum = parseTimestamp(ts);
+        if (cleanB && tsNum >= startOfTodayMs) {
+          initialClearedScans[cleanB] = tsNum;
+        }
+      }
+    }
 
-    // Filter out scans that are from previous days or have been deleted
+    // Filter out scans that are from previous days, deleted, or already cleared/finished today
     initialScanOrder = initialScanOrder.filter((b: string) => {
       const cleanB = String(b).trim();
       if (deletedBarcodesSet.has(cleanB) || deletedAttendanceKeysSet.has(`${todayKey}_${cleanB}`)) {
@@ -450,7 +462,10 @@ export function loadLocalData(): SystemData {
       }
       const timeIso = initialScanTimes[b];
       if (typeof timeIso === "string" && timeIso.includes("T")) {
-        return timeIso.startsWith(todayKey);
+        if (!timeIso.startsWith(todayKey)) return false;
+        const clearedAt = initialClearedScans[cleanB];
+        if (clearedAt && parseTimestamp(timeIso) <= clearedAt) return false;
+        return true;
       }
       // Strict rule: scans without verified today timestamp must never bleed into a new day
       return false;
@@ -567,6 +582,7 @@ export function loadLocalData(): SystemData {
       deletedAttendanceKeys: deletedAttendanceKeysList,
       attendanceWipedAt: parseTimestamp(parsed.attendanceWipedAt) || 0,
       scanLogUpdatedAt: parseTimestamp(parsed.scanLogUpdatedAt) || 0,
+      clearedScanBarcodes: initialClearedScans,
       updatedAt: parseTimestamp(parsed.updatedAt) || Date.now(),
     };
     saveToLocalStorage(loaded, false);
@@ -1725,12 +1741,31 @@ export function mergeCloudDataWithLocal(local: SystemData, cloud: Partial<System
     }
   });
 
-  // Filter out any stale scans that are from a previous date so the scanner is always fresh for today
-  const mergedOrder = preMergedOrder.filter((barcode) => {
-    const timeIso = combinedScanTimes[barcode];
-    if (typeof timeIso === "string" && timeIso.includes("T")) {
-      return timeIso.startsWith(todayKey);
+  // Merge clearedScanBarcodes timestamps (max wins per barcode) for today
+  const startOfTodayMs = new Date(`${todayKey}T00:00:00`).getTime();
+  const mergedClearedScans: Record<string, number> = {};
+  for (const src of [cloud.clearedScanBarcodes, local.clearedScanBarcodes]) {
+    if (!src || typeof src !== "object") continue;
+    for (const [b, ts] of Object.entries(src)) {
+      const cleanB = String(b).trim();
+      const tsNum = parseTimestamp(ts);
+      if (cleanB && tsNum >= startOfTodayMs) {
+        mergedClearedScans[cleanB] = Math.max(mergedClearedScans[cleanB] || 0, tsNum);
+      }
     }
+  }
+
+  // Filter out stale scans from previous dates and scans already cleared/finished today
+  const mergedOrder = preMergedOrder.filter((barcode) => {
+    const cleanB = String(barcode).trim();
+    const timeIso = combinedScanTimes[barcode];
+    const clearedAt = mergedClearedScans[cleanB];
+    if (typeof timeIso === "string" && timeIso.includes("T")) {
+      if (!timeIso.startsWith(todayKey)) return false;
+      if (clearedAt && parseTimestamp(timeIso) <= clearedAt) return false;
+      return true;
+    }
+    if (clearedAt) return false;
     return true;
   });
 
@@ -1893,6 +1928,7 @@ export function mergeCloudDataWithLocal(local: SystemData, cloud: Partial<System
     deletedAttendanceKeys,
     attendanceWipedAt: Math.max(local.attendanceWipedAt || 0, cloud.attendanceWipedAt || 0),
     scanLogUpdatedAt: Math.max(localScanTime, cloudScanTime),
+    clearedScanBarcodes: mergedClearedScans,
     updatedAt: Math.max(localTime, cloudTime),
   };
 }
@@ -3007,7 +3043,8 @@ export function saveAttendanceAndStudentsBatch(
   scanLogTimes: Record<string, string>,
   students: Student[],
   immediateSync: boolean = false,
-  deferCloudSyncUntilGroupFinished: boolean = false
+  deferCloudSyncUntilGroupFinished: boolean = false,
+  clearedScanBarcodes?: Record<string, number>
 ): void {
   const current = loadLocalData();
   const todayKey = getTodayKey();
@@ -3024,6 +3061,10 @@ export function saveAttendanceAndStudentsBatch(
     scanLogOrder,
     scanLogTimes,
     scanLogUpdatedAt: now,
+    clearedScanBarcodes:
+      clearedScanBarcodes !== undefined
+        ? clearedScanBarcodes
+        : current.clearedScanBarcodes || {},
     updatedAt: now,
   };
 
